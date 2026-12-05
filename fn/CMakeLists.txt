@@ -5,6 +5,29 @@
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 
+# FNFL: the engine resolves driver entry points with cudaGetDriverEntryPointByVersion (fn/model/kv_pool.cpp,
+# fn/runtime/cache_util.cpp, fn/runtime/target.cpp), an API introduced in the CUDA 12.5 runtime. Check the headers
+# this build actually selected rather than the toolkit CMake happened to find, so that a host with older cudart stops
+# here with the reason instead of dying mid-compile on an undeclared identifier.
+include(CheckCXXSourceCompiles)
+set(_fnfl_saved_required_includes ${CMAKE_REQUIRED_INCLUDES})
+list(APPEND CMAKE_REQUIRED_INCLUDES ${CUDAToolkit_INCLUDE_DIRS})
+check_cxx_source_compiles([[
+#include <cuda_runtime.h>
+#if !defined(CUDART_VERSION) || CUDART_VERSION < 12050
+#error "cudart headers older than 12.5"
+#endif
+int main() { return 0; }
+]] FNFL_HAS_CUDART_125)
+set(CMAKE_REQUIRED_INCLUDES ${_fnfl_saved_required_includes})
+if(NOT FNFL_HAS_CUDART_125)
+    message(FATAL_ERROR
+        "FNFL needs CUDA runtime headers 12.5 or newer: cudaGetDriverEntryPointByVersion is not declared in the "
+        "headers this build selected. Install a newer cudart, or point the build at headers you already have, e.g. "
+        "-DCMAKE_CXX_FLAGS=\"-isystem /path/to/cudart-12.8/include\" "
+        "-DCUDA_cudart_LIBRARY=/path/to/cudart-12.8/lib/libcudart.so.")
+endif()
+
 set(FNFL_WARNINGS -Wall -Wextra)
 
 function(fnfl_target_flags target)
