@@ -1,5 +1,6 @@
 #include "fn/runtime/prefill.h"
 
+#include "fn/kernels/head/head.h"
 #include "fn/kernels/ple/ple.h"
 #include "fn/model/pass.h"
 #include "fn/model/state.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,27 @@ bool cuda_ok(cudaError_t e, const char * what, std::string & err) {
 
 double since(clk::time_point t0) {
     return std::chrono::duration<double>(clk::now() - t0).count();
+}
+
+bool check_prompt_rows(model::prompt_path & path, const model::prompt_chunk & chunk, target & t, std::string & err) {
+    const char * check = std::getenv("FNFL_TEST_PREFILL_ROWS");
+    if (check == nullptr || check[0] != '1' || check[1] != '\0' || chunk.rows < 2) return true;
+    const int32_t rows = std::min(chunk.rows, 16);
+    const int32_t first = chunk.rows - rows;
+    for (int32_t i = first; i < chunk.rows; i += fn::head::max_rows) {
+        const int32_t tile = std::min(fn::head::max_rows, chunk.rows - i);
+        int32_t batched[fn::head::max_rows] = {};
+        if (!path.head_input(chunk, i, tile, err) || !t.test_prompt_greedy(tile, batched, err)) return false;
+        for (int32_t j = 0; j < tile; ++j) {
+            int32_t scalar = -1;
+            if (!path.head_input(chunk, i + j, 1, err) || !t.test_prompt_greedy(1, &scalar, err)) return false;
+            if (batched[j] != scalar) {
+                return fail(err, "prefill head: batched and scalar greedy disagree at row " + std::to_string(i + j));
+            }
+        }
+    }
+    fprintf(stderr, "FNFL prefill head test: %d batched greedy IDs match scalar\n", rows);
+    return true;
 }
 
 } // namespace
@@ -982,7 +1005,7 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
         }
         s.last_join_s    = since(t0);
         if (!pp_->check_errors(err) || !t.prompt_commit(ch.rows, model::prompt_last_version(pc), err) ||
-            !pp_->publish(pc, err)) {
+            !pp_->publish(pc, err) || (m_->win.head && !check_prompt_rows(*pp_, pc, t, err))) {
             return false;
         }
         ++s.rounds;
@@ -1420,7 +1443,7 @@ bool prefiller::job_finish_chunk(target & t, pf_job & j, bool & done, std::strin
     model::prompt_path & pp = j.lane == 0 ? *pp_ : *pp2_;
     // MUP2: the chunk commits its last piece's version (the halves' 1 or 2)
     if (!pp.check_errors(err) || !t.prompt_commit(ch.rows, model::prompt_last_version(j.pc), err) ||
-        !pp.publish(j.pc, err)) {
+        !pp.publish(j.pc, err) || (m_->win.head && !check_prompt_rows(pp, j.pc, t, err))) {
         return false;
     }
     ++j.stats.rounds;

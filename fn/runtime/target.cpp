@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -964,6 +965,29 @@ bool target::prompt_logits(int32_t rows, std::string & err) {
         return fail(err, "prompt head: rings reset");
     }
     return true;
+}
+
+bool target::test_prompt_greedy(int32_t rows, int32_t * ids, std::string & err) {
+    if (ids == nullptr || !prompt_logits(rows, err)) return false;
+    constexpr int32_t n = fn::head::n_vocab_card;
+    std::vector<float> shard(size_t(rows) * n);
+    std::vector<float> best(rows);
+    std::fill_n(ids, rows, -1);
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
+            !cuda_ok(cudaMemcpy(shard.data(), p_[c].logits, shard.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                     "read prompt logits", err)) return false;
+        for (int32_t r = 0; r < rows; ++r) {
+            for (int32_t j = 0; j < n; ++j) {
+                const float value = shard[size_t(r) * n + j];
+                if (!std::isnan(value) && (ids[r] < 0 || value > best[r])) {
+                    ids[r] = c * n + j;
+                    best[r] = value;
+                }
+            }
+        }
+    }
+    return std::find(ids, ids + rows, -1) == ids + rows || fail(err, "prompt logits: all-NaN test row");
 }
 
 bool target::restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gdn_steps, std::string & err) {
