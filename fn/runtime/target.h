@@ -389,6 +389,8 @@ class target {
     bool prompt_head(std::string & err);
     // Evaluate staged prefill rows into scratch logits without advancing the token ledger.
     bool prompt_logits(int32_t rows, std::string & err);
+    // Like prompt_logits, then resolve both vocabulary shards on device; read back only token IDs.
+    bool prompt_greedy(int32_t rows, int32_t * ids, std::string & err);
     // Test oracle: read back scratch logits and resolve the greedy winner across both shards.
     bool test_prompt_greedy(int32_t rows, int32_t * ids, std::string & err);
     // ME11: gdn_steps, the checkpoint's live GDN records, which the load put into bank 0 and set 0: the selector

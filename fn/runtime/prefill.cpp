@@ -62,7 +62,7 @@ bool check_prompt_rows(model::prompt_path & path, const model::prompt_chunk & ch
     for (int32_t i = first; i < chunk.rows; i += fn::head::max_rows) {
         const int32_t tile = std::min(fn::head::max_rows, chunk.rows - i);
         int32_t batched[fn::head::max_rows] = {};
-        if (!path.head_input(chunk, i, tile, err) || !t.test_prompt_greedy(tile, batched, err)) return false;
+        if (!path.head_input(chunk, i, tile, err) || !t.prompt_greedy(tile, batched, err)) return false;
         for (int32_t j = 0; j < tile; ++j) {
             int32_t scalar = -1;
             if (!path.head_input(chunk, i + j, 1, err) || !t.test_prompt_greedy(1, &scalar, err)) return false;

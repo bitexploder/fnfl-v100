@@ -967,6 +967,42 @@ bool target::prompt_logits(int32_t rows, std::string & err) {
     return true;
 }
 
+bool target::prompt_greedy(int32_t rows, int32_t * ids, std::string & err) {
+    if (ids == nullptr) return fail(err, "prompt greedy: no result buffer");
+    if (!prompt_logits(rows, err)) return false;
+    const fn::xchg::rings & rg = *m_->rings;
+    constexpr auto kind = fn::xchg::msg::greedy;
+    constexpr int32_t n = fn::head::n_vocab_card;
+    for (int32_t c = 0; c < 2; ++c) {
+        model::pass_card & p = p_[c];
+        const fn::head::reduce_args a = {p.logits, n, c * n, p.pair_own, rg.slot(1 - c, kind, 0), p.greedy_work};
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err)) return false;
+        if (!fn::head::greedy_reduce(rows, a, st_[c])) return fail(err, "prompt greedy: reduce launch");
+    }
+    for (int32_t c = 0; c < 2; ++c) {
+        model::pass_card & p = p_[c];
+        const fn::head::decide_args a = {p.pair_own, rg.slot(c, kind, 0), p.desc->argmax, rg.err(c), nullptr, c};
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err)) return false;
+        if (!fn::head::greedy_decide(rows, a, st_[c])) return fail(err, "prompt greedy: decide launch");
+    }
+    int32_t found[2][fn::head::max_rows] = {};
+    uint32_t words[2] = {};
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
+            !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "prompt greedy", err) ||
+            !cuda_ok(cudaMemcpy(found[c], p_[c].desc->argmax, size_t(rows) * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                     "read prompt greedy IDs", err) || !rg.read_err(c, words[c])) {
+            return err.empty() ? fail(err, "prompt greedy: error word read") : false;
+        }
+    }
+    if ((words[0] | words[1]) != 0 || !std::equal(found[0], found[0] + rows, found[1]) ||
+        std::any_of(found[0], found[0] + rows, [](int32_t id) { return id < 0 || id >= fn::head::n_vocab; })) {
+        return fail(err, "prompt greedy: invalid result or shard disagreement");
+    }
+    std::copy_n(found[0], rows, ids);
+    return true;
+}
+
 bool target::test_prompt_greedy(int32_t rows, int32_t * ids, std::string & err) {
     if (ids == nullptr || !prompt_logits(rows, err)) return false;
     constexpr int32_t n = fn::head::n_vocab_card;
