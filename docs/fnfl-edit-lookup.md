@@ -13,3 +13,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. \
 ```
 
 GPU acceptance: compare exact token IDs, including after a rejected lookup, a cached follow-up and at EOG/token budget boundaries. Benchmark copy-heavy Markdown and YAML, a mixed rewrite, and a novel-output control. Record lookup acceptance, decode tokens/s and end-to-end time. Do not claim speedup or token parity until measured.
+
+### Wide-path rollback reference
+
+`python3 fn/tools/test_burst_checkpoint.py http://127.0.0.1:18098` exercises FNFL's existing checkpoint-and-replay over actual model state. It makes a clean completion, installs a deliberately wrong 16-token extension, then restores and replays the corrected prefix. The 0/8/15-token common-prefix cases must match the clean 24-token completion exactly; the corrected request logs must show checkpoint restores at 8192, 8192 and 8207. This is a rollback reference, not wide speculative decoding. Ares measured 190–209 ms to restore and replay in these cases, so reusing the whole public prefill transaction per rejected burst is not the intended serving design.
