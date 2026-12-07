@@ -995,7 +995,37 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
         pc.draft   = t.draft_on();
         pc.more    = k + 1 < plan.size();
         // MUP1 piece 5: rotary positions are cells plus the slot's offset; VIS1: the image ledger's planes and rows
-        if (!chunk_positions(t, 0, pc, false, err) || !t.prompt_begin(err) || !chunk_window(t, *pp_, pc, err)) {
+        if (!chunk_positions(t, 0, pc, false, err)) return false;
+        const char * trial_mode = std::getenv("FNFL_TEST_DISCARD_BURST");
+        if (trial_mode && trial_mode[0] == '1' && trial_mode[1] == '\0' && pc.start > 0 && pc.rows >= 16 &&
+            !m_->single && !m_->kv_host && t.card(0).c.ex_service == nullptr && m_->win.whole() && t.images().empty()) {
+            const auto trial_start = clk::now();
+            model::prompt_chunk trial = pc;
+            trial.rows = trial.half[0] = 16;
+            trial.half[1] = 0;
+            trial.more = false;
+            int32_t tokens[16];
+            std::copy_n(pc.tok, 16, tokens);
+            // Disturb the forward pass. PLE input is intentionally left staged for the real chunk;
+            // this throwaway path tests isolation, not greedy decisions on the mutated input.
+            tokens[8] = tokens[8] == 0 ? 1 : 0;
+            trial.tok = tokens;
+            if (!pp_->chunk(trial, err)) return false;
+            for (int32_t c = 0; c < 2; ++c) {
+                if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+                    !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "trial join", err)) {
+                    return false;
+                }
+            }
+            if (!pp_->check_errors(err)) return false;
+            // No prompt_commit or publish: committed selectors and MTP carry are still the
+            // original ones. Rebuild the arena; replay overwrites speculative suffix cells.
+            if (!pp_->run_start(t.slot().cur, err)) return false;
+            pc.seq = seq_++;
+            fprintf(stderr, "FNFL discard burst test: start %lld; rows 16; trial and reset %.3f ms\n",
+                    static_cast<long long>(pc.start), since(trial_start) * 1e3);
+        }
+        if (!t.prompt_begin(err) || !chunk_window(t, *pp_, pc, err)) {
             return false;
         }
         for (int32_t c = 0; c < nc; ++c) {

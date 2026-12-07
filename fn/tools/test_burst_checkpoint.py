@@ -6,6 +6,7 @@ Check its stderr for corrected-request restores at 8192, 8192 and 8207.
 This exercises existing checkpoint/replay; it is not a wide decode benchmark.
 """
 import argparse
+import hashlib
 import json
 import urllib.request
 
@@ -52,8 +53,9 @@ def main():
         actual = complete(prefix + good, True)
         if actual != expected:
             raise RuntimeError(f'accepted={keep}: replay differs from clean run')
+        digest = hashlib.sha256(json.dumps(actual[0], separators=(',', ':')).encode()).hexdigest()
         print(json.dumps(dict(common_proposal_tokens=keep, proposal_tokens=16,
-                              output_tokens=len(actual[0]), stop=actual[1], parity=True)), flush=True)
+                              output_tokens=len(actual[0]), stop=actual[1], parity=True, sha256=digest)), flush=True)
 
 
 if __name__ == '__main__':
