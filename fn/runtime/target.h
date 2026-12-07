@@ -387,6 +387,8 @@ class target {
     bool prompt_begin(std::string & err);
     bool prompt_commit(int32_t rows, int32_t k, std::string & err);
     bool prompt_head(std::string & err);
+    // Evaluate staged prefill rows into scratch logits without advancing the token ledger.
+    bool prompt_logits(int32_t rows, std::string & err);
     // ME11: gdn_steps, the checkpoint's live GDN records, which the load put into bank 0 and set 0: the selector
     // becomes (0, 0, gdn_steps) on both cards
     bool restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gdn_steps, std::string & err);

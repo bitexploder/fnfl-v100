@@ -868,6 +868,22 @@ bool target::prompt_head(std::string & err) {
     if (l_.u != 0 || l_.n < 1) {
         return fail(err, "prompt head: the prompt is not fully processed");
     }
+    if (!prompt_logits(1, err)) return false;
+    if (tier_ != nullptr && !m_->single &&
+        (!tier_->decode(l_.n - 1, l_.n, l_.n, st_[0], err) ||
+         !cuda_ok(cudaSetDevice(m_->device[0]), "cudaSetDevice", err) ||
+         !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[0])), "prompt decode window", err))) {
+        return false;
+    }
+    l_.retained     = true;
+    l_.retained_row = 0;
+    return check_ledger(err);
+}
+
+bool target::prompt_logits(int32_t rows, std::string & err) {
+    if (rows < 1 || rows > fn::head::max_rows) {
+        return fail(err, "prompt logits: row count outside the decode head capacity");
+    }
     const fn::xchg::rings & rg = *m_->rings;
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
@@ -909,14 +925,14 @@ bool target::prompt_head(std::string & err) {
             bool ok = false;
             if (part < 2 && p.head.q8_down != nullptr) {
                 // TTTS2: the Q8_0 head HC, both cards' downs (part 0) before their ups (part 1)
-                ok = model::head_q8_sub(p, head_args(c), 1, part, st_[c]);
+                ok = model::head_q8_sub(p, head_args(c), rows, part, st_[c]);
             } else if (part < 2 && m_->single) {
                 // ME12: one device's head HC is one launch (hc::head_pair) at part 0, its scratch card 0's ws.mom[1]
                 // (pass.cpp pass_pair_enqueue); the streams were synchronized above
                 ok = part == 1 || c == 1 ||
-                     fn::hc::head_pair(1, { { head_args(0), head_args(1) }, p_[0].c.ws.mom[1] }, st_[0]);
+                     fn::hc::head_pair(rows, { { head_args(0), head_args(1) }, p_[0].c.ws.mom[1] }, st_[0]);
             } else if (part < 2) {
-                ok = fn::hc::head_sub(1, part + 1, head_args(c), st_[c]);
+                ok = fn::hc::head_sub(rows, part + 1, head_args(c), st_[c]);
             } else {
                 const fn::head::logits_args la = { rg.slot(c, fn::xchg::msg::hmix, s),
                                                    rg.err(c),
@@ -926,17 +942,12 @@ bool target::prompt_head(std::string & err) {
                                                    p.logits,
                                                    nullptr,
                                                    p.out_q8 };
-                ok = fn::head::logits(1, la, st_[c]);
+                ok = fn::head::logits(rows, la, st_[c]);
             }
             if (!ok) {
                 return fail(err, "prompt head: part " + std::to_string(part));
             }
         }
-    }
-    // MEKV: publish both decode windows before prefill reports ready; the joins below include their copies.
-    if (tier_ != nullptr && !m_->single &&
-        !tier_->decode(l_.n - 1, l_.n, l_.n, st_[0], err)) {
-        return false;
     }
     uint32_t e[2] = { 0, 0 };
     for (int32_t c = 0; c < 2; ++c) {
@@ -952,9 +963,7 @@ bool target::prompt_head(std::string & err) {
     if (!rg.reset_all()) {
         return fail(err, "prompt head: rings reset");
     }
-    l_.retained     = true;
-    l_.retained_row = 0;
-    return check_ledger(err);
+    return true;
 }
 
 bool target::restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gdn_steps, std::string & err) {
