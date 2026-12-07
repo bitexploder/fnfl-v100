@@ -59,10 +59,15 @@ bool check_prompt_rows(model::prompt_path & path, const model::prompt_chunk & ch
     if (check == nullptr || check[0] != '1' || check[1] != '\0' || chunk.rows < 2) return true;
     const int32_t rows = std::min(chunk.rows, 16);
     const int32_t first = chunk.rows - rows;
+    const char * trace = std::getenv("FNFL_TEST_PREFILL_TRACE");
+    std::vector<int32_t> tested;
     for (int32_t i = first; i < chunk.rows; i += fn::head::max_rows) {
         const int32_t tile = std::min(fn::head::max_rows, chunk.rows - i);
         int32_t batched[fn::head::max_rows] = {};
         if (!path.head_input(chunk, i, tile, err) || !t.prompt_greedy(tile, batched, err)) return false;
+        if (trace != nullptr && trace[0] == '1' && trace[1] == '\0') {
+            tested.insert(tested.end(), batched, batched + tile);
+        }
         for (int32_t j = 0; j < tile; ++j) {
             int32_t scalar = -1;
             if (!path.head_input(chunk, i + j, 1, err) || !t.test_prompt_greedy(1, &scalar, err)) return false;
@@ -72,6 +77,11 @@ bool check_prompt_rows(model::prompt_path & path, const model::prompt_chunk & ch
         }
     }
     fprintf(stderr, "FNFL prefill head test: %d batched greedy IDs match scalar\n", rows);
+    if (!tested.empty()) {
+        std::string line = "FNFL prefill head trace: " + std::to_string(chunk.start + first);
+        for (int32_t id : tested) line += " " + std::to_string(id);
+        fprintf(stderr, "%s\n", line.c_str());
+    }
     return true;
 }
 
