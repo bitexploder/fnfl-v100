@@ -6,7 +6,9 @@ The committed prompt is indexed at request start. A match on the latest three to
 
 Opt in to native wide verification with `--fnfl-edit-burst` (implies short lookup). On compatible resident two-card single-slot greedy text, it tries one 48-row prefill burst per request, only after at least 12 verified contiguous copied tokens and with 47 source proposals available. A full hit publishes directly; a partial hit replays the accepted input prefix, then normal decoding resumes. The configurable 32–256-row scaling in [DankAttn](https://github.com/Dankpaws/DankAttn) is not implemented. Batch-shape numerical differences can still affect greedy decisions; this is experimental, not a guarantee of universal output parity.
 
-On the short tuning fixtures, gated wide versus short-only preserved exact IDs and stop types across all 15 measured pairs. Markdown: 224.36 → 257.78 tok/s; YAML: 219.80 → 219.75; fresh prose: 144.22 → 144.15. Raw logs: `~/reports/fnfl-burst-ab-20261207-165316/`. These fixtures tuned the gate; held-out longer edits, cached follow-ups, and stop handling need independent validation.
+On the short tuning fixtures, gated wide versus short-only preserved exact IDs and stop types across all 15 measured pairs. Markdown: 224.36 → 257.78 tok/s; YAML: 219.80 → 219.75; fresh prose: 144.22 → 144.15. Raw logs: `~/reports/fnfl-burst-ab-20261207-165316/`.
+
+Held-out dual-V100 run (`fn/tools/test_burst_heldout.py`, `~/reports/fnfl-burst-heldout-20261207-170959/`): all 12 measured pairs matched token IDs, text and stop reason. The two exact documentation edits generated 1,155 and 836 tokens, gaining 0.9% and 1.5% decode throughput with one burst each. All four cached follow-ups per arm reused the committed prefix and completed identically. The stop string fired at output token 37, inside the wide step (started after output token 19); wall time regressed from 0.738 to 0.787 s because some verified rows were not needed. This supports keeping the feature opt-in, not enabling it by default.
 
 Host-only matcher test from the repo root:
 

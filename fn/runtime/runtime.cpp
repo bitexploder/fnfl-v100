@@ -1128,8 +1128,8 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
                             s.wall_s = since(start);
                             std::copy(shadow_ids.begin(), shadow_ids.end(), s.out);
                             x.edit.observe(p, s.a);
-                            fprintf(stderr, "FNFL live burst commit: tokens %d; pending %d; %s\n",
-                                    s.n_out, t.slot().pending, full ? "direct" : "replay");
+                            fprintf(stderr, "FNFL live burst commit: tokens %d; pending %d; %s; output before %d\n",
+                                    s.n_out, t.slot().pending, full ? "direct" : "replay", x.n_gen);
                         }
                     }
                 }
