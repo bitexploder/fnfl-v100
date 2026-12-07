@@ -132,6 +132,7 @@ struct engine_config {
     float top_p = 0.95f;
     float min_p = 0.05f;
     int32_t spec_d = spec_d_default; // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
+    bool edit_lookup = false;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
@@ -534,7 +535,7 @@ class engine {
         int32_t think_extra[max_step_tokens] = {}; // IFR1 R3: past the budget, finishing a character
     };
 
-    const bool edit_lookup_enabled_;
+
     run_status failed(run_status s, const std::string & what);
     // step's halves around its rounds: the checks and cells (b: the budget), and the record of a step that ran or not
     run_status step_enter(int32_t slot, const int32_t * out, int32_t & b);

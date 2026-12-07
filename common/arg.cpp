@@ -4363,6 +4363,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fnfl.spec_d = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-edit-lookup"},
+        "FNFL: propose short prompt continuations for single-slot greedy text edits (default: off)",
+        [](common_params & params) { params.fnfl.edit_lookup = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // FNFL (MUP1 piece 3): small reads beside writers in one step
     add_opt(
         common_arg(

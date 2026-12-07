@@ -10,9 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace fn::runtime {
@@ -254,10 +252,7 @@ constexpr int64_t step_cells = max_step_tokens + 64;
 
 } // namespace
 
-engine::engine() : edit_lookup_enabled_([] {
-    const char * value = std::getenv("FNFL_EDIT_LOOKUP");
-    return value && std::string_view(value) == "1";
-}()) {}
+engine::engine() = default;
 
 engine::~engine() {
     shutdown();
@@ -667,6 +662,16 @@ void engine::finish(slot_rt & x, const char * ended) {
     x.sum = s;
     x.sum_line = buf;
     fprintf(stderr, "%s\n", buf);
+    if (c_.edit_lookup) {
+        int32_t rounds = 0, proposed = 0, accepted = 0;
+        for (const step_info & st : x.steps) {
+            if (!st.lookup) continue;
+            ++rounds;
+            proposed += st.d;
+            accepted += std::min(st.a, st.n_out);
+        }
+        fprintf(stderr, "FNFL edit lookup: rounds %d; proposed %d; accepted %d\n", rounds, proposed, accepted);
+    }
     // ME3: the request's one expert-cache line (its settings and the counters since its prefill's entry)
     x.cache_line.clear();
     if (ex_ != nullptr) {
@@ -1058,7 +1063,7 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
     target & t = *x.t;
     const auto & stop = eog(slot);
     edit_lookup::proposal p;
-    const bool edit = edit_lookup_enabled_ && n_slots() == 1 && !t.stage_front() && !t.stage_back() &&
+    const bool edit = c_.edit_lookup && n_slots() == 1 && !t.stage_front() && !t.stage_back() &&
                       t.sampling().temp <= 0.0f && t.images().empty();
     if (edit) {
         const auto & l = t.slot();
