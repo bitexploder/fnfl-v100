@@ -865,6 +865,22 @@ bool target::prompt_commit(int32_t rows, int32_t k, std::string & err) {
     return check_ledger(err);
 }
 
+bool target::commit_decode_prefix(const std::vector<int32_t> & output, int32_t k, std::string & err) {
+    if (l_.u != 1 || l_.pending < 0 || output.empty() || output.size() > 64 ||
+        std::any_of(output.begin(), output.end(), [](int32_t id) { return id < 0 || id >= fn::head::n_vocab; })) {
+        return fail(err, "decode prefix commit: invalid output or no pending token");
+    }
+    if (!prompt_begin(err)) return false;
+    l_.tok.insert(l_.tok.end(), output.begin(), output.end() - 1);
+    l_.u = static_cast<int64_t>(output.size());
+    if (!prompt_commit(static_cast<int32_t>(output.size()), k, err)) return false;
+    l_.tok.push_back(output.back());
+    l_.pending = output.back();
+    l_.u = 1;
+    l_.o += static_cast<int64_t>(output.size());
+    return check_ledger(err);
+}
+
 bool target::prompt_head(std::string & err) {
     if (l_.u != 0 || l_.n < 1) {
         return fail(err, "prompt head: the prompt is not fully processed");

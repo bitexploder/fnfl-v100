@@ -1086,14 +1086,18 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
     }
     step_info s;
     bool ran = true;
+    bool committed = false;
     if (p.count >= 2 && !x.shadow_tried) {
         const char * mode = std::getenv("FNFL_TEST_LIVE_BURST");
-        if (mode && mode[0] == '1' && mode[1] == '\0') {
+        const bool inject_cut = mode && std::string(mode) == "commit-cut";
+        const bool replay = inject_cut || (mode && std::string(mode) == "commit");
+        if (mode && (replay || (mode[0] == '1' && mode[1] == '\0'))) {
             auto props = x.edit.extend(p, std::min(63, b - 1));
             props.erase(std::find_if(props.begin(), props.end(), [&](int32_t id) { return is_eog(stop, id); }),
                         props.end());
             if (props.size() >= 16) {
                 x.shadow_tried = true;
+                if (inject_cut) props[2] = props[2] == 0 ? 1 : 0;
                 const auto start = clk::now();
                 ran = pf_->shadow_scores(t, props, shadow_ids, err_);
                 if (ran) {
@@ -1101,11 +1105,32 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
                                           props.begin()) + 1;
                     fprintf(stderr, "FNFL live burst shadow: rows %zu; accepted %zu; score %.3f ms\n",
                             shadow_ids.size(), shadow_check - 1, since(start) * 1e3);
+                    if (replay) {
+                        shadow_ids.resize(std::min(shadow_check, size_t(max_step_tokens)));
+                        const auto eos = std::find_if(shadow_ids.begin(), shadow_ids.end(),
+                                                      [&](int32_t id) { return is_eog(stop, id); });
+                        if (eos != shadow_ids.end()) shadow_ids.erase(eos + 1, shadow_ids.end());
+                        s.n_before = t.slot().n;
+                        ran = pf_->replay_decode_prefix(t, shadow_ids, err_);
+                        if (ran) {
+                            committed = true;
+                            s.kind = 2;
+                            s.lookup = true;
+                            s.d = p.count;
+                            s.n_out = static_cast<int32_t>(shadow_ids.size());
+                            s.a = std::min(s.n_out - 1, static_cast<int32_t>(shadow_check - 1));
+                            s.end = is_eog(stop, shadow_ids.back());
+                            s.wall_s = since(start);
+                            std::copy(shadow_ids.begin(), shadow_ids.end(), s.out);
+                            x.edit.observe(p, s.a);
+                            fprintf(stderr, "FNFL live burst commit: tokens %d; pending %d\n", s.n_out, t.slot().pending);
+                        }
+                    }
                 }
             }
         }
     }
-    if (ran && p.count >= 2) {
+    if (ran && !committed && p.count >= 2) {
         static_assert(edit_lookup::max_tokens <= max_spec_d);
         const auto start = clk::now();
         s.n_before = t.slot().n;
@@ -1120,11 +1145,11 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
             --s.waits;
             x.edit.observe(p, s.n_out - 1);
         }
-    } else if (ran) {
+    } else if (ran && !committed) {
         if (edit) x.edit.fallback();
         ran = runtime::step(t, b, c_.spec_d, stop, s, err_, nullptr, &x.think);
     }
-    if (ran && shadow_check > 0) {
+    if (ran && !committed && shadow_check > 0) {
         const size_t checked = std::min(shadow_check, size_t(s.n_out));
         if (!std::equal(s.out, s.out + checked, shadow_ids.begin())) {
             ran = fail(err_, "live burst shadow: target verdict differs from decode");

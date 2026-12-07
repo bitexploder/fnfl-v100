@@ -671,17 +671,16 @@ bool prefiller::begin(target & t, const std::vector<int32_t> & all, int64_t n_re
     return true;
 }
 
-bool prefiller::shadow_scores(target & t, const std::vector<int32_t> & proposal, std::vector<int32_t> & ids,
-                              std::string & err) {
+bool prefiller::stage_decode_chunk(target & t, const std::vector<int32_t> & suffix, bool draft, std::string & err) {
     const auto & l = t.slot();
-    const int32_t rows = static_cast<int32_t>(proposal.size()) + 1;
+    const int32_t rows = static_cast<int32_t>(suffix.size()) + 1;
     if (m_->single || m_->kv_host || m_->pool != nullptr || !m_->win.whole() || !t.images().empty() ||
         t.card(0).c.ex_service != nullptr || busy_[0] >= 0 || l.u != 1 || l.pending < 0 ||
-        t.draft_n() != l.n || rows < 2 || rows > 64) {
+        t.draft_n() != l.n || rows > 64) {
         return fail(err, "shadow burst: unsupported slot or geometry");
     }
     std::vector<int32_t> tokens(l.tok);
-    tokens.insert(tokens.end(), proposal.begin(), proposal.end());
+    tokens.insert(tokens.end(), suffix.begin(), suffix.end());
     join();
     model::pass_card * cards[2] = {&t.card(0), &t.card(1)};
     model::draft_card * drafts[2] = {&t.draft(0), &t.draft(1)};
@@ -701,14 +700,34 @@ bool prefiller::shadow_scores(target & t, const std::vector<int32_t> & proposal,
     chunk.tok = tokens.data() + l.n;
     chunk.e[0] = dev_[0][0];
     chunk.e[1] = dev_[0][1];
-    // No draft writes, prompt_begin, commit or publish. Decode's ledger, selectors and MTP carry stay live.
-    chunk.draft = false;
+    chunk.draft = draft;
     if (!pp_->run_start(l.cur, err) || !pp_->chunk(chunk, err)) return false;
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
             !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "shadow forward", err)) return false;
     }
     if (!pp_->check_errors(err)) return false;
+    if (draft) {
+        if (!pp_->publish(chunk, err)) return false;
+        for (int32_t c = 0; c < 2; ++c) {
+            if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+                !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "burst carry", err)) return false;
+        }
+    }
+    return true;
+}
+
+bool prefiller::replay_decode_prefix(target & t, const std::vector<int32_t> & output, std::string & err) {
+    if (output.empty()) return fail(err, "burst replay: no decided output");
+    const std::vector<int32_t> suffix(output.begin(), output.end() - 1);
+    return stage_decode_chunk(t, suffix, true, err) && t.commit_decode_prefix(output, 1, err);
+}
+
+bool prefiller::shadow_scores(target & t, const std::vector<int32_t> & proposal, std::vector<int32_t> & ids,
+                              std::string & err) {
+    if (!stage_decode_chunk(t, proposal, false, err)) return false;
+    model::prompt_chunk chunk;
+    const int32_t rows = chunk.rows = static_cast<int32_t>(proposal.size()) + 1;
     ids.resize(rows);
     for (int32_t r = 0; r < rows; r += fn::head::max_rows) {
         const int32_t tile = std::min(rows - r, fn::head::max_rows);

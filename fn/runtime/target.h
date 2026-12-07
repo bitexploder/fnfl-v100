@@ -386,6 +386,8 @@ class target {
     //   round is in flight); logits row 0 retained. Synchronous.
     bool prompt_begin(std::string & err);
     bool prompt_commit(int32_t rows, int32_t k, std::string & err);
+    // A scored burst evaluated [old pending, output except its last token]. Keep the last output pending.
+    bool commit_decode_prefix(const std::vector<int32_t> & output, int32_t k, std::string & err);
     bool prompt_head(std::string & err);
     // Evaluate staged prefill rows into scratch logits without advancing the token ledger.
     bool prompt_logits(int32_t rows, std::string & err);

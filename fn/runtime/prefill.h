@@ -315,6 +315,7 @@ class prefiller {
     // Experimental live-decode shadow: score [pending, proposals...] without publishing it.
     bool shadow_scores(target & t, const std::vector<int32_t> & proposal, std::vector<int32_t> & ids,
                        std::string & err);
+    bool replay_decode_prefix(target & t, const std::vector<int32_t> & output, std::string & err);
     // every checkpoint forgotten (a failure left the slot's state unknown); MU1: the slot's (owner's) on a multi-slot
     // engine
     void drop_all() { book_.clear(); }
@@ -447,6 +448,7 @@ class prefiller {
                             int64_t start, int32_t rows, float * e, std::string & err);
 
   private:
+    bool stage_decode_chunk(target & t, const std::vector<int32_t> & suffix, bool draft, std::string & err);
     bool run_forced(target &                      t,
                     pf_run_stats &                s,
                     const std::vector<pf_chunk> & plan,
