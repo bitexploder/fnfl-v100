@@ -20,6 +20,7 @@
 // with its message and forgets the checkpoints; the next prefill resets the slot (target::reset) and re-prefills.
 
 #include "fn/kernels/samp/samp.h"
+#include "fn/runtime/edit_lookup.h"
 #include "fn/runtime/joint.h"
 #include "fn/runtime/pace.h"
 #include "fn/runtime/prefill.h"
@@ -73,6 +74,7 @@ struct step_info {
     bool joint = false; // FMU2: the verify round was a joint round's lane (step_joint)
     // TTTS1 (engine_config::record_hash): the step's decision hash (the sampler record's, fn/kernels/samp/samp.h)
     uint64_t hash  = 0;
+    bool lookup = false; // prompt lookup supplied this round's speculative proposals
 };
 
 // between a speculative step's draft step and its verify round (fnfl-drive spec's recorded rounds); r: the draft step's
@@ -496,6 +498,7 @@ class engine {
     // one slot's request state (MU1: the one-slot engine's members, a slot each)
     struct slot_rt {
         std::unique_ptr<target> t;
+        edit_lookup edit;
         request_options req;
         bool valid = false;        // the device state matches the ledger (false: restore a checkpoint or re-prefill)
         std::vector<int32_t> keep; // while !valid: the tokens the slot holds, restored or re-prefilled next
@@ -531,6 +534,7 @@ class engine {
         int32_t think_extra[max_step_tokens] = {}; // IFR1 R3: past the budget, finishing a character
     };
 
+    const bool edit_lookup_enabled_;
     run_status failed(run_status s, const std::string & what);
     // step's halves around its rounds: the checks and cells (b: the budget), and the record of a step that ran or not
     run_status step_enter(int32_t slot, const int32_t * out, int32_t & b);

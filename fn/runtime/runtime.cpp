@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fn::runtime {
@@ -252,7 +254,10 @@ constexpr int64_t step_cells = max_step_tokens + 64;
 
 } // namespace
 
-engine::engine() = default;
+engine::engine() : edit_lookup_enabled_([] {
+    const char * value = std::getenv("FNFL_EDIT_LOOKUP");
+    return value && std::string_view(value) == "1";
+}()) {}
 
 engine::~engine() {
     shutdown();
@@ -1049,9 +1054,48 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         pace_steps(&slot, 1, t0, &left);
         return rs;
     }
+    slot_rt & x = s_[size_t(slot)];
+    target & t = *x.t;
+    const auto & stop = eog(slot);
+    edit_lookup::proposal p;
+    const bool edit = edit_lookup_enabled_ && n_slots() == 1 && !t.stage_front() && !t.stage_back() &&
+                      t.sampling().temp <= 0.0f && t.images().empty();
+    if (edit) {
+        const auto & l = t.slot();
+        if (x.n_gen == 0) {
+            // Index once at the request boundary, including cache-reused prompt tokens.
+            x.edit.reset(l.tok.data(), l.tok.size());
+        } else if (l.u == 1 && !x.think.active()) {
+            p = x.edit.find(l.tok, b - 1);
+            for (int32_t j = 0; j < p.count; ++j) {
+                if (is_eog(stop, p.tokens[j])) {
+                    p.count = j;
+                    break;
+                }
+            }
+        }
+    }
     step_info s;
-    const bool ran = runtime::step(*s_[size_t(slot)].t, b, c_.spec_d, eog(slot), s, err_, nullptr,
-                                   &s_[size_t(slot)].think);
+    bool ran;
+    if (p.count >= 2) {
+        static_assert(edit_lookup::max_tokens <= max_spec_d);
+        const auto start = clk::now();
+        s.n_before = t.slot().n;
+        s.kind = 2;
+        s.lookup = true;
+        s.d = p.count;
+        std::copy_n(p.tokens.begin(), p.count, s.prop);
+        // Skip only the neural proposal round. Keep normal verification, version
+        // cut/rollback, target decisions, and MTP catchup for the committed rows.
+        ran = step_rest(t, b, stop, start, s, err_);
+        if (ran) {
+            --s.waits;
+            x.edit.observe(p, s.n_out - 1);
+        }
+    } else {
+        if (edit) x.edit.fallback();
+        ran = runtime::step(t, b, c_.spec_d, stop, s, err_, nullptr, &x.think);
+    }
     const run_status st   = step_leave(slot, ran, s, out, n_out, end);
     const bool       left = st != run_status::ok || end;
     pace_steps(&slot, 1, t0, &left);
@@ -1144,6 +1188,7 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
                 n_slots() > 1 ? ("slot " + std::to_string(slot) + " ").c_str() : "",
                 s.kind == 0   ? "bootstrap"
                 : s.kind == 1 ? "generate"
+                : s.lookup    ? "lookup"
                               : "spec",
                 static_cast<long long>(s.n_before), s.d, s.a);
         for (int32_t j = 0; j < s.n_out; ++j) {

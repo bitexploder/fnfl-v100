@@ -1,0 +1,15 @@
+# FNFL prompt lookup (experimental)
+
+`FNFL_EDIT_LOOKUP=1` before launching `llama-server` enables the short lookup path. Compare the **same** binary with the variable unset. Use a single slot, text-only greedy requests, no explicit reasoning token budget, and disable thinking in the chat template for the edit benchmarks. Keep the base/draft weights, MTP depth, and context the same. For diagnostic runs, `--fnfl-check-state` logs `kind lookup` and `d`/`a` counts; take timing with that trace turned off in both arms.
+
+The committed prompt is indexed at request start. A match on the latest three tokens can propose 2–4 tokens from the prompt, favouring a forward cursor near the last accepted copy. The existing target verifier and MTP catch-up still run. Misses fall back to MTP; fewer than two accepted proposals back off for three rounds. Nothing is copied into the output without verification. This does not implement the 32–256-row prefill verifier in [DankAttn](https://github.com/Dankpaws/DankAttn) or promise identical token IDs in the presence of batch-shape numerical differences.
+
+Host-only matcher test from the repo root:
+
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. \
+    fn/tools/edit_lookup_test.cpp -o "$TMPDIR/fnfl-edit-lookup-test"
+"$TMPDIR/fnfl-edit-lookup-test"
+```
+
+GPU acceptance: compare exact token IDs, including after a rejected lookup, a cached follow-up and at EOG/token budget boundaries. Benchmark copy-heavy Markdown and YAML, a mixed rewrite, and a novel-output control. Record lookup acceptance, decode tokens/s and end-to-end time. Do not claim speedup or token parity until measured.
