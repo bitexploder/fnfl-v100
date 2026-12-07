@@ -312,6 +312,9 @@ class prefiller {
     // (optional, BG1) runs after every chunk but the last; when it returns false the run stops there with the
     // chunk's work complete on both cards and its checkpoint (if due) written, st->stopped set and false returned
     bool run(target & t, pf_run_stats * st, std::string & err, const prefill_progress & progress = {});
+    // Experimental live-decode shadow: score [pending, proposals...] without publishing it.
+    bool shadow_scores(target & t, const std::vector<int32_t> & proposal, std::vector<int32_t> & ids,
+                       std::string & err);
     // every checkpoint forgotten (a failure left the slot's state unknown); MU1: the slot's (owner's) on a multi-slot
     // engine
     void drop_all() { book_.clear(); }

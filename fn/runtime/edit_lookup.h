@@ -62,6 +62,16 @@ public:
 
     void fallback() { if (cooldown_ > 0) --cooldown_; }
 
+    std::vector<int32_t> extend(const proposal & p, int32_t limit) const {
+        std::vector<int32_t> out;
+        if (p.count < 2) return out;
+        for (size_t i = p.start; i < prompt_.size() && prompt_[i] >= 0 &&
+             static_cast<int32_t>(out.size()) < limit; ++i) {
+            out.push_back(prompt_[i]);
+        }
+        return out;
+    }
+
 private:
     static uint64_t key(const int32_t * p) {
         uint64_t h = 14695981039346656037ull;

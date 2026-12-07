@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -1063,6 +1064,8 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
     target & t = *x.t;
     const auto & stop = eog(slot);
     edit_lookup::proposal p;
+    std::vector<int32_t> shadow_ids;
+    size_t shadow_check = 0;
     const bool edit = c_.edit_lookup && n_slots() == 1 && !t.stage_front() && !t.stage_back() &&
                       t.sampling().temp <= 0.0f && t.images().empty();
     if (edit) {
@@ -1070,6 +1073,7 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         if (x.n_gen == 0) {
             // Index once at the request boundary, including cache-reused prompt tokens.
             x.edit.reset(l.tok.data(), l.tok.size());
+            x.shadow_tried = false;
         } else if (l.u == 1 && !x.think.active()) {
             p = x.edit.find(l.tok, b - 1);
             for (int32_t j = 0; j < p.count; ++j) {
@@ -1081,8 +1085,27 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         }
     }
     step_info s;
-    bool ran;
-    if (p.count >= 2) {
+    bool ran = true;
+    if (p.count >= 2 && !x.shadow_tried) {
+        const char * mode = std::getenv("FNFL_TEST_LIVE_BURST");
+        if (mode && mode[0] == '1' && mode[1] == '\0') {
+            auto props = x.edit.extend(p, std::min(63, b - 1));
+            props.erase(std::find_if(props.begin(), props.end(), [&](int32_t id) { return is_eog(stop, id); }),
+                        props.end());
+            if (props.size() >= 16) {
+                x.shadow_tried = true;
+                const auto start = clk::now();
+                ran = pf_->shadow_scores(t, props, shadow_ids, err_);
+                if (ran) {
+                    shadow_check = size_t(std::mismatch(props.begin(), props.end(), shadow_ids.begin()).first -
+                                          props.begin()) + 1;
+                    fprintf(stderr, "FNFL live burst shadow: rows %zu; accepted %zu; score %.3f ms\n",
+                            shadow_ids.size(), shadow_check - 1, since(start) * 1e3);
+                }
+            }
+        }
+    }
+    if (ran && p.count >= 2) {
         static_assert(edit_lookup::max_tokens <= max_spec_d);
         const auto start = clk::now();
         s.n_before = t.slot().n;
@@ -1097,9 +1120,15 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
             --s.waits;
             x.edit.observe(p, s.n_out - 1);
         }
-    } else {
+    } else if (ran) {
         if (edit) x.edit.fallback();
         ran = runtime::step(t, b, c_.spec_d, stop, s, err_, nullptr, &x.think);
+    }
+    if (ran && shadow_check > 0) {
+        const size_t checked = std::min(shadow_check, size_t(s.n_out));
+        if (!std::equal(s.out, s.out + checked, shadow_ids.begin())) {
+            ran = fail(err_, "live burst shadow: target verdict differs from decode");
+        }
     }
     const run_status st   = step_leave(slot, ran, s, out, n_out, end);
     const bool       left = st != run_status::ok || end;

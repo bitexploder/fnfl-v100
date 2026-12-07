@@ -671,6 +671,52 @@ bool prefiller::begin(target & t, const std::vector<int32_t> & all, int64_t n_re
     return true;
 }
 
+bool prefiller::shadow_scores(target & t, const std::vector<int32_t> & proposal, std::vector<int32_t> & ids,
+                              std::string & err) {
+    const auto & l = t.slot();
+    const int32_t rows = static_cast<int32_t>(proposal.size()) + 1;
+    if (m_->single || m_->kv_host || m_->pool != nullptr || !m_->win.whole() || !t.images().empty() ||
+        t.card(0).c.ex_service != nullptr || busy_[0] >= 0 || l.u != 1 || l.pending < 0 ||
+        t.draft_n() != l.n || rows < 2 || rows > 64) {
+        return fail(err, "shadow burst: unsupported slot or geometry");
+    }
+    std::vector<int32_t> tokens(l.tok);
+    tokens.insert(tokens.end(), proposal.begin(), proposal.end());
+    join();
+    model::pass_card * cards[2] = {&t.card(0), &t.card(1)};
+    model::draft_card * drafts[2] = {&t.draft(0), &t.draft(1)};
+    pp_->bind(cards, drafts);
+    cont_job_[0] = -1;
+    dev_tag_job_[0] = -1;
+    if (!gather_rows(t.ple(), m_->ple_table, tokens, l.n, rows, host_[0], err) || !upload(0, rows, err)) return false;
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+            !cuda_ok(cudaStreamWaitEvent(static_cast<cudaStream_t>(t.stream(c)),
+                      static_cast<cudaEvent_t>(uploaded_[0][c]), 0), "shadow upload", err)) return false;
+    }
+    model::prompt_chunk chunk;
+    chunk.seq = seq_++;
+    chunk.start = l.n;
+    chunk.rows = chunk.half[0] = rows;
+    chunk.tok = tokens.data() + l.n;
+    chunk.e[0] = dev_[0][0];
+    chunk.e[1] = dev_[0][1];
+    // No draft writes, prompt_begin, commit or publish. Decode's ledger, selectors and MTP carry stay live.
+    chunk.draft = false;
+    if (!pp_->run_start(l.cur, err) || !pp_->chunk(chunk, err)) return false;
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+            !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "shadow forward", err)) return false;
+    }
+    if (!pp_->check_errors(err)) return false;
+    ids.resize(rows);
+    for (int32_t r = 0; r < rows; r += fn::head::max_rows) {
+        const int32_t tile = std::min(rows - r, fn::head::max_rows);
+        if (!pp_->head_input(chunk, r, tile, err) || !t.prompt_greedy(tile, ids.data() + r, err)) return false;
+    }
+    return true;
+}
+
 bool prefiller::run(target & t, pf_run_stats * st, std::string & err, const prefill_progress & progress) {
     const auto t0 = clk::now();
     const ledger & l = t.slot();

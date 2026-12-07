@@ -500,6 +500,7 @@ class engine {
     struct slot_rt {
         std::unique_ptr<target> t;
         edit_lookup edit;
+        bool shadow_tried = false;
         request_options req;
         bool valid = false;        // the device state matches the ledger (false: restore a checkpoint or re-prefill)
         std::vector<int32_t> keep; // while !valid: the tokens the slot holds, restored or re-prefilled next
