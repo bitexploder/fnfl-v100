@@ -561,9 +561,9 @@ int32_t engine::think_budget(const slot_rt & x, int32_t b) const {
     return std::min(b, std::max(1, x.think.room()));
 }
 
-void engine::think_step(int32_t slot, int32_t * add, uint32_t & forced, int32_t * extra) const {
+void engine::think_step(int32_t slot, int32_t * add, uint64_t & forced, int32_t * extra) const {
     forced = 0;
-    for (int32_t j = 0; j < max_step_tokens; ++j) {
+    for (int32_t j = 0; j < max_step_output_tokens; ++j) {
         add[j] = slot_ok(slot) ? s_[size_t(slot)].think_add[j] : 0;
         extra[j] = slot_ok(slot) ? s_[size_t(slot)].think_extra[j] : 0;
     }
@@ -1099,31 +1099,34 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
                 x.shadow_tried = true;
                 if (inject_cut) props[2] = props[2] == 0 ? 1 : 0;
                 const auto start = clk::now();
-                ran = pf_->shadow_scores(t, props, shadow_ids, err_);
+                ran = pf_->shadow_scores(t, props, shadow_ids, err_, replay);
                 if (ran) {
                     shadow_check = size_t(std::mismatch(props.begin(), props.end(), shadow_ids.begin()).first -
                                           props.begin()) + 1;
                     fprintf(stderr, "FNFL live burst shadow: rows %zu; accepted %zu; score %.3f ms\n",
                             shadow_ids.size(), shadow_check - 1, since(start) * 1e3);
                     if (replay) {
-                        shadow_ids.resize(std::min(shadow_check, size_t(max_step_tokens)));
+                        shadow_ids.resize(std::min(shadow_check, size_t(max_step_output_tokens)));
                         const auto eos = std::find_if(shadow_ids.begin(), shadow_ids.end(),
                                                       [&](int32_t id) { return is_eog(stop, id); });
                         if (eos != shadow_ids.end()) shadow_ids.erase(eos + 1, shadow_ids.end());
                         s.n_before = t.slot().n;
-                        ran = pf_->replay_decode_prefix(t, shadow_ids, err_);
+                        const bool full = shadow_ids.size() == props.size() + 1;
+                        ran = full ? pf_->publish_decode_trial(t, shadow_ids, err_)
+                                   : pf_->replay_decode_prefix(t, shadow_ids, err_);
                         if (ran) {
                             committed = true;
                             s.kind = 2;
                             s.lookup = true;
-                            s.d = p.count;
+                            s.d = static_cast<int32_t>(props.size());
                             s.n_out = static_cast<int32_t>(shadow_ids.size());
                             s.a = std::min(s.n_out - 1, static_cast<int32_t>(shadow_check - 1));
                             s.end = is_eog(stop, shadow_ids.back());
                             s.wall_s = since(start);
                             std::copy(shadow_ids.begin(), shadow_ids.end(), s.out);
                             x.edit.observe(p, s.a);
-                            fprintf(stderr, "FNFL live burst commit: tokens %d; pending %d\n", s.n_out, t.slot().pending);
+                            fprintf(stderr, "FNFL live burst commit: tokens %d; pending %d; %s\n",
+                                    s.n_out, t.slot().pending, full ? "direct" : "replay");
                         }
                     }
                 }
@@ -1202,7 +1205,7 @@ void engine::step_joint(const int32_t * slots, int32_t n, joint_step_out * res) 
 run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end) {
     slot_rt & x = s_[size_t(slot)];
     x.think_forced = 0;
-    for (int32_t j = 0; j < max_step_tokens; ++j) {
+    for (int32_t j = 0; j < max_step_output_tokens; ++j) {
         x.think_add[j] = 0;
         x.think_extra[j] = 0;
     }
@@ -1223,7 +1226,7 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
     // FBH1 A3: counted without a budget too, when the request names the reasoning sequences
     for (int32_t j = 0; j < s.n_out && x.think.tracks(); ++j) {
         if (x.think.forced() == s.out[j]) {
-            x.think_forced |= 1u << uint32_t(j);
+            x.think_forced |= UINT64_C(1) << uint32_t(j);
         }
         const int32_t e0 = x.think.extra_n();
         x.think_add[j] = x.think.observe(s.out[j]);

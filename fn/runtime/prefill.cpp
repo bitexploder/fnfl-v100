@@ -707,25 +707,25 @@ bool prefiller::stage_decode_chunk(target & t, const std::vector<int32_t> & suff
             !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "shadow forward", err)) return false;
     }
     if (!pp_->check_errors(err)) return false;
-    if (draft) {
-        if (!pp_->publish(chunk, err)) return false;
-        for (int32_t c = 0; c < 2; ++c) {
-            if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
-                !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "burst carry", err)) return false;
-        }
-    }
     return true;
+}
+
+bool prefiller::publish_decode_trial(target & t, const std::vector<int32_t> & output, std::string & err) {
+    if (output.empty() || output.size() > 64) return fail(err, "burst publish: invalid output size");
+    model::prompt_chunk chunk;
+    chunk.rows = static_cast<int32_t>(output.size());
+    return pp_->publish(chunk, err) && t.commit_decode_prefix(output, 1, err);
 }
 
 bool prefiller::replay_decode_prefix(target & t, const std::vector<int32_t> & output, std::string & err) {
     if (output.empty()) return fail(err, "burst replay: no decided output");
     const std::vector<int32_t> suffix(output.begin(), output.end() - 1);
-    return stage_decode_chunk(t, suffix, true, err) && t.commit_decode_prefix(output, 1, err);
+    return stage_decode_chunk(t, suffix, true, err) && publish_decode_trial(t, output, err);
 }
 
 bool prefiller::shadow_scores(target & t, const std::vector<int32_t> & proposal, std::vector<int32_t> & ids,
-                              std::string & err) {
-    if (!stage_decode_chunk(t, proposal, false, err)) return false;
+                              std::string & err, bool prepare_draft) {
+    if (!stage_decode_chunk(t, proposal, prepare_draft, err)) return false;
     model::prompt_chunk chunk;
     const int32_t rows = chunk.rows = static_cast<int32_t>(proposal.size()) + 1;
     ids.resize(rows);

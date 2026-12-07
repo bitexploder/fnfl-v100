@@ -1920,7 +1920,7 @@ private:
     // a step's tokens into the slot: the state check, each token's processing and the request's end
     void apply_step(server_slot & slot, const fnfl_step_result & r) {
         fnfl_range_scope nvtx_apply("server.apply_step"); // TTTS7
-        if (r.n_tokens < 1) {
+        if (r.n_tokens < 1 || r.n_tokens > FNFL_STEP_OUTPUT_TOKENS) {
             engine_failed(slot, FNFL_ERROR);
             return;
         }

@@ -314,7 +314,8 @@ class prefiller {
     bool run(target & t, pf_run_stats * st, std::string & err, const prefill_progress & progress = {});
     // Experimental live-decode shadow: score [pending, proposals...] without publishing it.
     bool shadow_scores(target & t, const std::vector<int32_t> & proposal, std::vector<int32_t> & ids,
-                       std::string & err);
+                       std::string & err, bool prepare_draft = false);
+    bool publish_decode_trial(target & t, const std::vector<int32_t> & output, std::string & err);
     bool replay_decode_prefix(target & t, const std::vector<int32_t> & output, std::string & err);
     // every checkpoint forgotten (a failure left the slot's state unknown); MU1: the slot's (owner's) on a multi-slot
     // engine

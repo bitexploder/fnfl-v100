@@ -23,7 +23,7 @@
 #include <cstdio>
 #include <memory>
 
-static_assert(sizeof(fnfl_step_result::tokens) / sizeof(int32_t) == fn::runtime::max_step_tokens,
+static_assert(sizeof(fnfl_step_result::tokens) / sizeof(int32_t) == fn::runtime::max_step_output_tokens,
               "fnfl.h's step result must hold a step");
 static_assert(sizeof(fnfl_step_result::think_add) == sizeof(fnfl_step_result::tokens),
               "fnfl.h's step result: a reasoning count a token");

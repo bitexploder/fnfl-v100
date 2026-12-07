@@ -52,6 +52,7 @@ enum class run_status : int32_t {
 };
 
 constexpr int32_t max_step_tokens = 5; // SP2: the sampled token and up to four accepted drafts
+constexpr int32_t max_step_output_tokens = 64; // server delivery, not the CUDA decode round geometry
 constexpr int32_t max_spec_d = 4;      // SP2: the most drafts a speculative step proposes (fn::model::draft_max_steps)
 constexpr int32_t spec_d_default = 2;  // SP2: the serving default
 
@@ -62,7 +63,7 @@ struct step_info {
     int32_t d = 0, a = 0; // the verify round's drafts and accepted drafts (before an end-of-generation cut)
     int32_t n_out = 0;    // the tokens returned (after the cut)
     int32_t prop[max_spec_d] = {-1, -1, -1, -1};
-    int32_t out[max_step_tokens] = {-1, -1, -1, -1, -1};
+    int32_t out[max_step_output_tokens] = {-1, -1, -1, -1, -1};
     bool end = false;  // out[n_out - 1] is an end-of-generation token
     bool cut = false;  // the verify round's tokens were cut back to an end-of-generation token
     int32_t waits = 0; // host waits: rounds, and the cut's synchronous write
@@ -346,7 +347,7 @@ class engine {
     int32_t                  pos_offset(int32_t slot) const;
     // GLFL16 thinking budget: the slot's tracker, and its last step's accounting (as joint_step_out's)
     const fn::think::tracker & think(int32_t slot) const { return s_[size_t(slot)].think; }
-    void think_step(int32_t slot, int32_t * add, uint32_t & forced, int32_t * extra) const;
+    void think_step(int32_t slot, int32_t * add, uint64_t & forced, int32_t * extra) const;
     // the tokens the slot's state holds (processed) and its pending token (-1: none)
     run_status history(int32_t slot, std::vector<int32_t> & tokens, int32_t & pending) const;
 
@@ -531,9 +532,9 @@ class engine {
         int64_t cells = 0;
         // GLFL16 thinking budget: the request's tracker, and its last step's tokens' accounting
         fn::think::tracker think;
-        int32_t think_add[max_step_tokens] = {};
-        uint32_t think_forced = 0;
-        int32_t think_extra[max_step_tokens] = {}; // IFR1 R3: past the budget, finishing a character
+        int32_t think_add[max_step_output_tokens] = {};
+        uint64_t think_forced = 0;
+        int32_t think_extra[max_step_output_tokens] = {}; // IFR1 R3: past the budget, finishing a character
     };
 
 
