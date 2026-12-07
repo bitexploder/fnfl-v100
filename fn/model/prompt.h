@@ -282,7 +282,9 @@ class prompt_path {
 
     // the last row's own half of the final streams into the pass's layer-47 boundary row 0 (hpost = hx = 0) for the
     // decode head (the caller runs it)
-    bool head_input(const prompt_chunk & c, std::string & err);
+    bool head_input(const prompt_chunk & c, std::string & err) { return head_input(c, c.rows - 1, 1, err); }
+    // Stage a contiguous slice into the bounded decode head scratch; no prompt state is published.
+    bool head_input(const prompt_chunk & c, int32_t first, int32_t rows, std::string & err);
 
     // TTTS1: a split stage's crossing of chunk c at layer k, the back's first layer. Per half, the state layer k's first
     // sublayer takes (PB3 folds layer k - 1's FFN exchange into layer k's HC, so the exchange is not combined here):

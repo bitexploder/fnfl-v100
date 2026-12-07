@@ -448,6 +448,8 @@ struct common_params_fnfl {
     std::string          ple_table;              // lazy or full; empty: the engine's default (lazy)
     bool                 ple_warm = true;        // STALL: --fnfl-ple-warm on|off
     int32_t              spec_d         = 2;     // SP2: the drafts a speculative step proposes, 1..4
+    bool                 edit_lookup   = false; // --fnfl-edit-lookup
+    bool                 edit_burst    = false; // --fnfl-edit-burst
     int32_t              small_read_rows = 512;   // MUP1: beside writers a read of at most N rows runs in one step
     // APF1 (--fnfl-writer-pause-ms P, 10 .. 1,000; live through POST /props tu.writer_pause_ms): beside writers each
     // box runs read units only before the latest start that keeps every writer group's next step within P ms

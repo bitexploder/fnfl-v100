@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -864,9 +865,41 @@ bool target::prompt_commit(int32_t rows, int32_t k, std::string & err) {
     return check_ledger(err);
 }
 
+bool target::commit_decode_prefix(const std::vector<int32_t> & output, int32_t k, std::string & err) {
+    if (l_.u != 1 || l_.pending < 0 || output.empty() || output.size() > 64 ||
+        std::any_of(output.begin(), output.end(), [](int32_t id) { return id < 0 || id >= fn::head::n_vocab; })) {
+        return fail(err, "decode prefix commit: invalid output or no pending token");
+    }
+    if (!prompt_begin(err)) return false;
+    l_.tok.insert(l_.tok.end(), output.begin(), output.end() - 1);
+    l_.u = static_cast<int64_t>(output.size());
+    if (!prompt_commit(static_cast<int32_t>(output.size()), k, err)) return false;
+    l_.tok.push_back(output.back());
+    l_.pending = output.back();
+    l_.u = 1;
+    l_.o += static_cast<int64_t>(output.size());
+    return check_ledger(err);
+}
+
 bool target::prompt_head(std::string & err) {
     if (l_.u != 0 || l_.n < 1) {
         return fail(err, "prompt head: the prompt is not fully processed");
+    }
+    if (!prompt_logits(1, err)) return false;
+    if (tier_ != nullptr && !m_->single &&
+        (!tier_->decode(l_.n - 1, l_.n, l_.n, st_[0], err) ||
+         !cuda_ok(cudaSetDevice(m_->device[0]), "cudaSetDevice", err) ||
+         !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[0])), "prompt decode window", err))) {
+        return false;
+    }
+    l_.retained     = true;
+    l_.retained_row = 0;
+    return check_ledger(err);
+}
+
+bool target::prompt_logits(int32_t rows, std::string & err) {
+    if (rows < 1 || rows > fn::head::max_rows) {
+        return fail(err, "prompt logits: row count outside the decode head capacity");
     }
     const fn::xchg::rings & rg = *m_->rings;
     for (int32_t c = 0; c < 2; ++c) {
@@ -909,14 +942,14 @@ bool target::prompt_head(std::string & err) {
             bool ok = false;
             if (part < 2 && p.head.q8_down != nullptr) {
                 // TTTS2: the Q8_0 head HC, both cards' downs (part 0) before their ups (part 1)
-                ok = model::head_q8_sub(p, head_args(c), 1, part, st_[c]);
+                ok = model::head_q8_sub(p, head_args(c), rows, part, st_[c]);
             } else if (part < 2 && m_->single) {
                 // ME12: one device's head HC is one launch (hc::head_pair) at part 0, its scratch card 0's ws.mom[1]
                 // (pass.cpp pass_pair_enqueue); the streams were synchronized above
                 ok = part == 1 || c == 1 ||
-                     fn::hc::head_pair(1, { { head_args(0), head_args(1) }, p_[0].c.ws.mom[1] }, st_[0]);
+                     fn::hc::head_pair(rows, { { head_args(0), head_args(1) }, p_[0].c.ws.mom[1] }, st_[0]);
             } else if (part < 2) {
-                ok = fn::hc::head_sub(1, part + 1, head_args(c), st_[c]);
+                ok = fn::hc::head_sub(rows, part + 1, head_args(c), st_[c]);
             } else {
                 const fn::head::logits_args la = { rg.slot(c, fn::xchg::msg::hmix, s),
                                                    rg.err(c),
@@ -926,17 +959,12 @@ bool target::prompt_head(std::string & err) {
                                                    p.logits,
                                                    nullptr,
                                                    p.out_q8 };
-                ok = fn::head::logits(1, la, st_[c]);
+                ok = fn::head::logits(rows, la, st_[c]);
             }
             if (!ok) {
                 return fail(err, "prompt head: part " + std::to_string(part));
             }
         }
-    }
-    // MEKV: publish both decode windows before prefill reports ready; the joins below include their copies.
-    if (tier_ != nullptr && !m_->single &&
-        !tier_->decode(l_.n - 1, l_.n, l_.n, st_[0], err)) {
-        return false;
     }
     uint32_t e[2] = { 0, 0 };
     for (int32_t c = 0; c < 2; ++c) {
@@ -952,9 +980,66 @@ bool target::prompt_head(std::string & err) {
     if (!rg.reset_all()) {
         return fail(err, "prompt head: rings reset");
     }
-    l_.retained     = true;
-    l_.retained_row = 0;
-    return check_ledger(err);
+    return true;
+}
+
+bool target::prompt_greedy(int32_t rows, int32_t * ids, std::string & err) {
+    if (ids == nullptr) return fail(err, "prompt greedy: no result buffer");
+    if (!prompt_logits(rows, err)) return false;
+    const fn::xchg::rings & rg = *m_->rings;
+    constexpr auto kind = fn::xchg::msg::greedy;
+    constexpr int32_t n = fn::head::n_vocab_card;
+    for (int32_t c = 0; c < 2; ++c) {
+        model::pass_card & p = p_[c];
+        const fn::head::reduce_args a = {p.logits, n, c * n, p.pair_own, rg.slot(1 - c, kind, 0), p.greedy_work};
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err)) return false;
+        if (!fn::head::greedy_reduce(rows, a, st_[c])) return fail(err, "prompt greedy: reduce launch");
+    }
+    for (int32_t c = 0; c < 2; ++c) {
+        model::pass_card & p = p_[c];
+        const fn::head::decide_args a = {p.pair_own, rg.slot(c, kind, 0), p.desc->argmax, rg.err(c), nullptr, c};
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err)) return false;
+        if (!fn::head::greedy_decide(rows, a, st_[c])) return fail(err, "prompt greedy: decide launch");
+    }
+    int32_t found[2][fn::head::max_rows] = {};
+    uint32_t words[2] = {};
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
+            !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "prompt greedy", err) ||
+            !cuda_ok(cudaMemcpy(found[c], p_[c].desc->argmax, size_t(rows) * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                     "read prompt greedy IDs", err) || !rg.read_err(c, words[c])) {
+            return err.empty() ? fail(err, "prompt greedy: error word read") : false;
+        }
+    }
+    if ((words[0] | words[1]) != 0 || !std::equal(found[0], found[0] + rows, found[1]) ||
+        std::any_of(found[0], found[0] + rows, [](int32_t id) { return id < 0 || id >= fn::head::n_vocab; })) {
+        return fail(err, "prompt greedy: invalid result or shard disagreement");
+    }
+    std::copy_n(found[0], rows, ids);
+    return true;
+}
+
+bool target::test_prompt_greedy(int32_t rows, int32_t * ids, std::string & err) {
+    if (ids == nullptr || !prompt_logits(rows, err)) return false;
+    constexpr int32_t n = fn::head::n_vocab_card;
+    std::vector<float> shard(size_t(rows) * n);
+    std::vector<float> best(rows);
+    std::fill_n(ids, rows, -1);
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
+            !cuda_ok(cudaMemcpy(shard.data(), p_[c].logits, shard.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                     "read prompt logits", err)) return false;
+        for (int32_t r = 0; r < rows; ++r) {
+            for (int32_t j = 0; j < n; ++j) {
+                const float value = shard[size_t(r) * n + j];
+                if (!std::isnan(value) && (ids[r] < 0 || value > best[r])) {
+                    ids[r] = c * n + j;
+                    best[r] = value;
+                }
+            }
+        }
+    }
+    return std::find(ids, ids + rows, -1) == ids + rows || fail(err, "prompt logits: all-NaN test row");
 }
 
 bool target::restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gdn_steps, std::string & err) {

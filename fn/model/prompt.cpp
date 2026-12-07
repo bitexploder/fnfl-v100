@@ -11,6 +11,7 @@
 #include "fn/kernels/gdn/gdn_prompt.h"
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/hc/hc_prompt.h"
+#include "fn/kernels/head/head.h"
 #include "fn/kernels/ple/ple.h"
 #include "fn/kernels/ple/ple_prompt.h"
 #include "fn/kernels/qsa/attend.h"
@@ -3292,19 +3293,21 @@ bool prompt_path::publish(const prompt_chunk & c, std::string & err) {
     return true;
 }
 
-bool prompt_path::head_input(const prompt_chunk & c, std::string & err) {
-    const int32_t last = c.rows - 1;
+bool prompt_path::head_input(const prompt_chunk & c, int32_t first, int32_t rows, std::string & err) {
+    if (rows < 1 || rows > fn::head::max_rows || first < 0 || c.rows < rows || first > c.rows - rows || c.rows > rc_) {
+        return fail(err, "prompt head: invalid row slice");
+    }
     for (int32_t k = 0; k < 2; ++k) {
         card_arena &  a   = a_[size_t(k)];
         pass_card &   p   = *p_[k];
         cudaStream_t  s   = static_cast<cudaStream_t>(p.c.stream);
-        const float * row = a.S + int64_t(last) * 4 * D;
+        const float * row = a.S + int64_t(first) * 4 * D;
         if (!cuda_ok(cudaSetDevice(m_->device[k]), "device", err) ||
             !cuda_ok(cudaMemcpy2DAsync(p.c.ws.x[1], size_t(F) * 4, row + ptrdiff_t(k) * F, size_t(D) * 4, size_t(F) * 4,
-                                       4, cudaMemcpyDeviceToDevice, s),
+                                       size_t(rows) * 4, cudaMemcpyDeviceToDevice, s),
                      "head input", err) ||
-            !cuda_ok(cudaMemsetAsync(p.c.ws.inject[1], 0, size_t(16), s), "head input", err) ||
-            !cuda_ok(cudaMemsetAsync(p.c.ws.out[1], 0, size_t(F) * 4, s), "head input", err)) {
+            !cuda_ok(cudaMemsetAsync(p.c.ws.inject[1], 0, size_t(rows) * 16, s), "head input", err) ||
+            !cuda_ok(cudaMemsetAsync(p.c.ws.out[1], 0, size_t(rows) * F * 4, s), "head input", err)) {
             return false;
         }
     }

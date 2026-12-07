@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -560,9 +561,9 @@ int32_t engine::think_budget(const slot_rt & x, int32_t b) const {
     return std::min(b, std::max(1, x.think.room()));
 }
 
-void engine::think_step(int32_t slot, int32_t * add, uint32_t & forced, int32_t * extra) const {
+void engine::think_step(int32_t slot, int32_t * add, uint64_t & forced, int32_t * extra) const {
     forced = 0;
-    for (int32_t j = 0; j < max_step_tokens; ++j) {
+    for (int32_t j = 0; j < max_step_output_tokens; ++j) {
         add[j] = slot_ok(slot) ? s_[size_t(slot)].think_add[j] : 0;
         extra[j] = slot_ok(slot) ? s_[size_t(slot)].think_extra[j] : 0;
     }
@@ -662,6 +663,16 @@ void engine::finish(slot_rt & x, const char * ended) {
     x.sum = s;
     x.sum_line = buf;
     fprintf(stderr, "%s\n", buf);
+    if (c_.edit_lookup) {
+        int32_t rounds = 0, proposed = 0, accepted = 0;
+        for (const step_info & st : x.steps) {
+            if (!st.lookup) continue;
+            ++rounds;
+            proposed += st.d;
+            accepted += std::min(st.a, st.n_out);
+        }
+        fprintf(stderr, "FNFL edit lookup: rounds %d; proposed %d; accepted %d\n", rounds, proposed, accepted);
+    }
     // ME3: the request's one expert-cache line (its settings and the counters since its prefill's entry)
     x.cache_line.clear();
     if (ex_ != nullptr) {
@@ -1049,9 +1060,107 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         pace_steps(&slot, 1, t0, &left);
         return rs;
     }
+    slot_rt & x = s_[size_t(slot)];
+    target & t = *x.t;
+    const auto & stop = eog(slot);
+    edit_lookup::proposal p;
+    std::vector<int32_t> shadow_ids;
+    size_t shadow_check = 0;
+    const bool edit = c_.edit_lookup && n_slots() == 1 && !t.stage_front() && !t.stage_back() &&
+                      t.sampling().temp <= 0.0f && t.images().empty();
+    if (edit) {
+        const auto & l = t.slot();
+        if (x.n_gen == 0) {
+            // Index once at the request boundary, including cache-reused prompt tokens.
+            x.edit.reset(l.tok.data(), l.tok.size());
+            x.shadow_tried = false;
+        } else if (l.u == 1 && !x.think.active()) {
+            p = x.edit.find(l.tok, b - 1);
+            for (int32_t j = 0; j < p.count; ++j) {
+                if (is_eog(stop, p.tokens[j])) {
+                    p.count = j;
+                    break;
+                }
+            }
+        }
+    }
     step_info s;
-    const bool ran = runtime::step(*s_[size_t(slot)].t, b, c_.spec_d, eog(slot), s, err_, nullptr,
-                                   &s_[size_t(slot)].think);
+    bool ran = true;
+    bool committed = false;
+    if (p.count >= 2 && !x.shadow_tried) {
+        const char * mode = std::getenv("FNFL_TEST_LIVE_BURST");
+        const bool gated = c_.edit_burst && !m_->single && !m_->kv_host && m_->pool == nullptr && m_->win.whole() &&
+                           t.card(0).c.ex_service == nullptr && t.draft_n() == t.slot().n && x.edit.wide_ready(p);
+        const bool inject_cut = mode && std::string(mode) == "commit-cut";
+        const bool replay = gated || inject_cut || (mode && std::string(mode) == "commit");
+        if (replay || (mode && mode[0] == '1' && mode[1] == '\0')) {
+            constexpr int32_t gated_drafts = 47;
+            auto props = x.edit.extend(p, std::min(gated ? gated_drafts : 63, b - 1));
+            props.erase(std::find_if(props.begin(), props.end(), [&](int32_t id) { return is_eog(stop, id); }),
+                        props.end());
+            if (props.size() >= (gated ? size_t(gated_drafts) : 16u)) {
+                x.shadow_tried = true;
+                if (inject_cut) props[2] = props[2] == 0 ? 1 : 0;
+                const auto start = clk::now();
+                ran = pf_->shadow_scores(t, props, shadow_ids, err_, replay);
+                if (ran) {
+                    shadow_check = size_t(std::mismatch(props.begin(), props.end(), shadow_ids.begin()).first -
+                                          props.begin()) + 1;
+                    fprintf(stderr, "FNFL live burst shadow: rows %zu; accepted %zu; score %.3f ms\n",
+                            shadow_ids.size(), shadow_check - 1, since(start) * 1e3);
+                    if (replay) {
+                        shadow_ids.resize(std::min(shadow_check, size_t(max_step_output_tokens)));
+                        const auto eos = std::find_if(shadow_ids.begin(), shadow_ids.end(),
+                                                      [&](int32_t id) { return is_eog(stop, id); });
+                        if (eos != shadow_ids.end()) shadow_ids.erase(eos + 1, shadow_ids.end());
+                        s.n_before = t.slot().n;
+                        const bool full = shadow_ids.size() == props.size() + 1;
+                        ran = full ? pf_->publish_decode_trial(t, shadow_ids, err_)
+                                   : pf_->replay_decode_prefix(t, shadow_ids, err_);
+                        if (ran) {
+                            committed = true;
+                            s.kind = 2;
+                            s.lookup = true;
+                            s.d = static_cast<int32_t>(props.size());
+                            s.n_out = static_cast<int32_t>(shadow_ids.size());
+                            s.a = std::min(s.n_out - 1, static_cast<int32_t>(shadow_check - 1));
+                            s.end = is_eog(stop, shadow_ids.back());
+                            s.wall_s = since(start);
+                            std::copy(shadow_ids.begin(), shadow_ids.end(), s.out);
+                            x.edit.observe(p, s.a);
+                            fprintf(stderr, "FNFL live burst commit: tokens %d; pending %d; %s; output before %d\n",
+                                    s.n_out, t.slot().pending, full ? "direct" : "replay", x.n_gen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (ran && !committed && p.count >= 2) {
+        static_assert(edit_lookup::max_tokens <= max_spec_d);
+        const auto start = clk::now();
+        s.n_before = t.slot().n;
+        s.kind = 2;
+        s.lookup = true;
+        s.d = p.count;
+        std::copy_n(p.tokens.begin(), p.count, s.prop);
+        // Skip only the neural proposal round. Keep normal verification, version
+        // cut/rollback, target decisions, and MTP catchup for the committed rows.
+        ran = step_rest(t, b, stop, start, s, err_);
+        if (ran) {
+            --s.waits;
+            x.edit.observe_verified(p, s.a, s.out, s.n_out);
+        }
+    } else if (ran && !committed) {
+        if (edit) x.edit.fallback();
+        ran = runtime::step(t, b, c_.spec_d, stop, s, err_, nullptr, &x.think);
+    }
+    if (ran && !committed && shadow_check > 0) {
+        const size_t checked = std::min(shadow_check, size_t(s.n_out));
+        if (!std::equal(s.out, s.out + checked, shadow_ids.begin())) {
+            ran = fail(err_, "live burst shadow: target verdict differs from decode");
+        }
+    }
     const run_status st   = step_leave(slot, ran, s, out, n_out, end);
     const bool       left = st != run_status::ok || end;
     pace_steps(&slot, 1, t0, &left);
@@ -1099,7 +1208,7 @@ void engine::step_joint(const int32_t * slots, int32_t n, joint_step_out * res) 
 run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end) {
     slot_rt & x = s_[size_t(slot)];
     x.think_forced = 0;
-    for (int32_t j = 0; j < max_step_tokens; ++j) {
+    for (int32_t j = 0; j < max_step_output_tokens; ++j) {
         x.think_add[j] = 0;
         x.think_extra[j] = 0;
     }
@@ -1120,7 +1229,7 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
     // FBH1 A3: counted without a budget too, when the request names the reasoning sequences
     for (int32_t j = 0; j < s.n_out && x.think.tracks(); ++j) {
         if (x.think.forced() == s.out[j]) {
-            x.think_forced |= 1u << uint32_t(j);
+            x.think_forced |= UINT64_C(1) << uint32_t(j);
         }
         const int32_t e0 = x.think.extra_n();
         x.think_add[j] = x.think.observe(s.out[j]);
@@ -1144,6 +1253,7 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
                 n_slots() > 1 ? ("slot " + std::to_string(slot) + " ").c_str() : "",
                 s.kind == 0   ? "bootstrap"
                 : s.kind == 1 ? "generate"
+                : s.lookup    ? "lookup"
                               : "spec",
                 static_cast<long long>(s.n_before), s.d, s.a);
         for (int32_t j = 0; j < s.n_out; ++j) {

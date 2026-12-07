@@ -551,6 +551,8 @@ private:
         lp.config.ple_table      = params_base.fnfl.ple_table;
         lp.config.ple_warm       = params_base.fnfl.ple_warm;
         lp.config.spec_d         = params_base.fnfl.spec_d;
+        lp.config.edit_lookup    = params_base.fnfl.edit_lookup;
+        lp.config.edit_burst     = params_base.fnfl.edit_burst;
         lp.config.small_read_rows     = params_base.fnfl.small_read_rows;  // MUP1
         lp.config.draft_attention = params_base.fnfl.draft_attention;
         lp.config.check_state    = params_base.fnfl.check_state;
@@ -1919,7 +1921,7 @@ private:
     // a step's tokens into the slot: the state check, each token's processing and the request's end
     void apply_step(server_slot & slot, const fnfl_step_result & r) {
         fnfl_range_scope nvtx_apply("server.apply_step"); // TTTS7
-        if (r.n_tokens < 1) {
+        if (r.n_tokens < 1 || r.n_tokens > FNFL_STEP_OUTPUT_TOKENS) {
             engine_failed(slot, FNFL_ERROR);
             return;
         }

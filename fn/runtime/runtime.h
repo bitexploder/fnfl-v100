@@ -20,6 +20,7 @@
 // with its message and forgets the checkpoints; the next prefill resets the slot (target::reset) and re-prefills.
 
 #include "fn/kernels/samp/samp.h"
+#include "fn/runtime/edit_lookup.h"
 #include "fn/runtime/joint.h"
 #include "fn/runtime/pace.h"
 #include "fn/runtime/prefill.h"
@@ -51,6 +52,7 @@ enum class run_status : int32_t {
 };
 
 constexpr int32_t max_step_tokens = 5; // SP2: the sampled token and up to four accepted drafts
+constexpr int32_t max_step_output_tokens = 64; // server delivery, not the CUDA decode round geometry
 constexpr int32_t max_spec_d = 4;      // SP2: the most drafts a speculative step proposes (fn::model::draft_max_steps)
 constexpr int32_t spec_d_default = 2;  // SP2: the serving default
 
@@ -61,7 +63,7 @@ struct step_info {
     int32_t d = 0, a = 0; // the verify round's drafts and accepted drafts (before an end-of-generation cut)
     int32_t n_out = 0;    // the tokens returned (after the cut)
     int32_t prop[max_spec_d] = {-1, -1, -1, -1};
-    int32_t out[max_step_tokens] = {-1, -1, -1, -1, -1};
+    int32_t out[max_step_output_tokens] = {-1, -1, -1, -1, -1};
     bool end = false;  // out[n_out - 1] is an end-of-generation token
     bool cut = false;  // the verify round's tokens were cut back to an end-of-generation token
     int32_t waits = 0; // host waits: rounds, and the cut's synchronous write
@@ -73,6 +75,7 @@ struct step_info {
     bool joint = false; // FMU2: the verify round was a joint round's lane (step_joint)
     // TTTS1 (engine_config::record_hash): the step's decision hash (the sampler record's, fn/kernels/samp/samp.h)
     uint64_t hash  = 0;
+    bool lookup = false; // prompt lookup supplied this round's speculative proposals
 };
 
 // between a speculative step's draft step and its verify round (fnfl-drive spec's recorded rounds); r: the draft step's
@@ -130,6 +133,8 @@ struct engine_config {
     float top_p = 0.95f;
     float min_p = 0.05f;
     int32_t spec_d = spec_d_default; // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
+    bool edit_lookup = false;
+    bool edit_burst = false;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
@@ -343,7 +348,7 @@ class engine {
     int32_t                  pos_offset(int32_t slot) const;
     // GLFL16 thinking budget: the slot's tracker, and its last step's accounting (as joint_step_out's)
     const fn::think::tracker & think(int32_t slot) const { return s_[size_t(slot)].think; }
-    void think_step(int32_t slot, int32_t * add, uint32_t & forced, int32_t * extra) const;
+    void think_step(int32_t slot, int32_t * add, uint64_t & forced, int32_t * extra) const;
     // the tokens the slot's state holds (processed) and its pending token (-1: none)
     run_status history(int32_t slot, std::vector<int32_t> & tokens, int32_t & pending) const;
 
@@ -496,6 +501,8 @@ class engine {
     // one slot's request state (MU1: the one-slot engine's members, a slot each)
     struct slot_rt {
         std::unique_ptr<target> t;
+        edit_lookup edit;
+        bool shadow_tried = false;
         request_options req;
         bool valid = false;        // the device state matches the ledger (false: restore a checkpoint or re-prefill)
         std::vector<int32_t> keep; // while !valid: the tokens the slot holds, restored or re-prefilled next
@@ -526,10 +533,11 @@ class engine {
         int64_t cells = 0;
         // GLFL16 thinking budget: the request's tracker, and its last step's tokens' accounting
         fn::think::tracker think;
-        int32_t think_add[max_step_tokens] = {};
-        uint32_t think_forced = 0;
-        int32_t think_extra[max_step_tokens] = {}; // IFR1 R3: past the budget, finishing a character
+        int32_t think_add[max_step_output_tokens] = {};
+        uint64_t think_forced = 0;
+        int32_t think_extra[max_step_output_tokens] = {}; // IFR1 R3: past the budget, finishing a character
     };
+
 
     run_status failed(run_status s, const std::string & what);
     // step's halves around its rounds: the checks and cells (b: the budget), and the record of a step that ran or not

@@ -1,5 +1,6 @@
 #include "fn/runtime/prefill.h"
 
+#include "fn/kernels/head/head.h"
 #include "fn/kernels/ple/ple.h"
 #include "fn/model/pass.h"
 #include "fn/model/state.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,37 @@ bool cuda_ok(cudaError_t e, const char * what, std::string & err) {
 
 double since(clk::time_point t0) {
     return std::chrono::duration<double>(clk::now() - t0).count();
+}
+
+bool check_prompt_rows(model::prompt_path & path, const model::prompt_chunk & chunk, target & t, std::string & err) {
+    const char * check = std::getenv("FNFL_TEST_PREFILL_ROWS");
+    if (check == nullptr || check[0] != '1' || check[1] != '\0' || chunk.rows < 2) return true;
+    const int32_t rows = std::min(chunk.rows, 16);
+    const int32_t first = chunk.rows - rows;
+    const char * trace = std::getenv("FNFL_TEST_PREFILL_TRACE");
+    std::vector<int32_t> tested;
+    for (int32_t i = first; i < chunk.rows; i += fn::head::max_rows) {
+        const int32_t tile = std::min(fn::head::max_rows, chunk.rows - i);
+        int32_t batched[fn::head::max_rows] = {};
+        if (!path.head_input(chunk, i, tile, err) || !t.prompt_greedy(tile, batched, err)) return false;
+        if (trace != nullptr && trace[0] == '1' && trace[1] == '\0') {
+            tested.insert(tested.end(), batched, batched + tile);
+        }
+        for (int32_t j = 0; j < tile; ++j) {
+            int32_t scalar = -1;
+            if (!path.head_input(chunk, i + j, 1, err) || !t.test_prompt_greedy(1, &scalar, err)) return false;
+            if (batched[j] != scalar) {
+                return fail(err, "prefill head: batched and scalar greedy disagree at row " + std::to_string(i + j));
+            }
+        }
+    }
+    fprintf(stderr, "FNFL prefill head test: %d batched greedy IDs match scalar\n", rows);
+    if (!tested.empty()) {
+        std::string line = "FNFL prefill head trace: " + std::to_string(chunk.start + first);
+        for (int32_t id : tested) line += " " + std::to_string(id);
+        fprintf(stderr, "%s\n", line.c_str());
+    }
+    return true;
 }
 
 } // namespace
@@ -638,6 +671,71 @@ bool prefiller::begin(target & t, const std::vector<int32_t> & all, int64_t n_re
     return true;
 }
 
+bool prefiller::stage_decode_chunk(target & t, const std::vector<int32_t> & suffix, bool draft, std::string & err) {
+    const auto & l = t.slot();
+    const int32_t rows = static_cast<int32_t>(suffix.size()) + 1;
+    if (m_->single || m_->kv_host || m_->pool != nullptr || !m_->win.whole() || !t.images().empty() ||
+        t.card(0).c.ex_service != nullptr || busy_[0] >= 0 || l.u != 1 || l.pending < 0 ||
+        t.draft_n() != l.n || rows > 64) {
+        return fail(err, "shadow burst: unsupported slot or geometry");
+    }
+    std::vector<int32_t> tokens(l.tok);
+    tokens.insert(tokens.end(), suffix.begin(), suffix.end());
+    join();
+    model::pass_card * cards[2] = {&t.card(0), &t.card(1)};
+    model::draft_card * drafts[2] = {&t.draft(0), &t.draft(1)};
+    pp_->bind(cards, drafts);
+    cont_job_[0] = -1;
+    dev_tag_job_[0] = -1;
+    if (!gather_rows(t.ple(), m_->ple_table, tokens, l.n, rows, host_[0], err) || !upload(0, rows, err)) return false;
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+            !cuda_ok(cudaStreamWaitEvent(static_cast<cudaStream_t>(t.stream(c)),
+                      static_cast<cudaEvent_t>(uploaded_[0][c]), 0), "shadow upload", err)) return false;
+    }
+    model::prompt_chunk chunk;
+    chunk.seq = seq_++;
+    chunk.start = l.n;
+    chunk.rows = chunk.half[0] = rows;
+    chunk.tok = tokens.data() + l.n;
+    chunk.e[0] = dev_[0][0];
+    chunk.e[1] = dev_[0][1];
+    chunk.draft = draft;
+    if (!pp_->run_start(l.cur, err) || !pp_->chunk(chunk, err)) return false;
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+            !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "shadow forward", err)) return false;
+    }
+    if (!pp_->check_errors(err)) return false;
+    return true;
+}
+
+bool prefiller::publish_decode_trial(target & t, const std::vector<int32_t> & output, std::string & err) {
+    if (output.empty() || output.size() > 64) return fail(err, "burst publish: invalid output size");
+    model::prompt_chunk chunk;
+    chunk.rows = static_cast<int32_t>(output.size());
+    return pp_->publish(chunk, err) && t.commit_decode_prefix(output, 1, err);
+}
+
+bool prefiller::replay_decode_prefix(target & t, const std::vector<int32_t> & output, std::string & err) {
+    if (output.empty()) return fail(err, "burst replay: no decided output");
+    const std::vector<int32_t> suffix(output.begin(), output.end() - 1);
+    return stage_decode_chunk(t, suffix, true, err) && publish_decode_trial(t, output, err);
+}
+
+bool prefiller::shadow_scores(target & t, const std::vector<int32_t> & proposal, std::vector<int32_t> & ids,
+                              std::string & err, bool prepare_draft) {
+    if (!stage_decode_chunk(t, proposal, prepare_draft, err)) return false;
+    model::prompt_chunk chunk;
+    const int32_t rows = chunk.rows = static_cast<int32_t>(proposal.size()) + 1;
+    ids.resize(rows);
+    for (int32_t r = 0; r < rows; r += fn::head::max_rows) {
+        const int32_t tile = std::min(rows - r, fn::head::max_rows);
+        if (!pp_->head_input(chunk, r, tile, err) || !t.prompt_greedy(tile, ids.data() + r, err)) return false;
+    }
+    return true;
+}
+
 bool prefiller::run(target & t, pf_run_stats * st, std::string & err, const prefill_progress & progress) {
     const auto t0 = clk::now();
     const ledger & l = t.slot();
@@ -962,7 +1060,49 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
         pc.draft   = t.draft_on();
         pc.more    = k + 1 < plan.size();
         // MUP1 piece 5: rotary positions are cells plus the slot's offset; VIS1: the image ledger's planes and rows
-        if (!chunk_positions(t, 0, pc, false, err) || !t.prompt_begin(err) || !chunk_window(t, *pp_, pc, err)) {
+        if (!chunk_positions(t, 0, pc, false, err)) return false;
+        const char * trial_mode = std::getenv("FNFL_TEST_DISCARD_BURST");
+        const bool sweep = trial_mode && std::string(trial_mode) == "sweep";
+        if (trial_mode && (sweep || (trial_mode[0] == '1' && trial_mode[1] == '\0')) && pc.start > 0 &&
+            !m_->single && !m_->kv_host && t.card(0).c.ex_service == nullptr && m_->win.whole() && t.images().empty()) {
+          for (int32_t width : {16, 32, 64, 128, 256}) {
+            if (width > pc.rows || (!sweep && width != 16)) break;
+            const auto trial_start = clk::now();
+            model::prompt_chunk trial = pc;
+            trial.rows = trial.half[0] = width;
+            trial.half[1] = 0;
+            trial.more = false;
+            std::vector<int32_t> tokens(pc.tok, pc.tok + width);
+            // Disturb the forward pass. PLE input is intentionally left staged for the real chunk;
+            // this throwaway path tests isolation, not greedy decisions on the mutated input.
+            tokens[width / 2] = tokens[width / 2] == 0 ? 1 : 0;
+            trial.tok = tokens.data();
+            if (!pp_->chunk(trial, err)) return false;
+            for (int32_t c = 0; c < 2; ++c) {
+                if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+                    !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "trial join", err)) {
+                    return false;
+                }
+            }
+            if (!pp_->check_errors(err)) return false;
+            const double forward_ms = since(trial_start) * 1e3;
+            if (sweep) {
+                for (int32_t r = 0; r < width; r += fn::head::max_rows) {
+                    const int32_t tile = std::min(width - r, fn::head::max_rows);
+                    int32_t ids[fn::head::max_rows];
+                    if (!pp_->head_input(trial, r, tile, err) || !t.prompt_greedy(tile, ids, err)) return false;
+                }
+            }
+            const double scored_ms = since(trial_start) * 1e3;
+            // No prompt_commit or publish: committed selectors and MTP carry are still the
+            // original ones. Rebuild the arena; replay overwrites speculative suffix cells.
+            if (!pp_->run_start(t.slot().cur, err)) return false;
+            pc.seq = seq_++;
+            fprintf(stderr, "FNFL discard burst test: start %lld; rows %d; forward %.3f ms; scored %.3f ms; total %.3f ms\n",
+                    static_cast<long long>(pc.start), width, forward_ms, scored_ms, since(trial_start) * 1e3);
+          }
+        }
+        if (!t.prompt_begin(err) || !chunk_window(t, *pp_, pc, err)) {
             return false;
         }
         for (int32_t c = 0; c < nc; ++c) {
@@ -982,7 +1122,7 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
         }
         s.last_join_s    = since(t0);
         if (!pp_->check_errors(err) || !t.prompt_commit(ch.rows, model::prompt_last_version(pc), err) ||
-            !pp_->publish(pc, err)) {
+            !pp_->publish(pc, err) || (m_->win.head && !check_prompt_rows(*pp_, pc, t, err))) {
             return false;
         }
         ++s.rounds;
@@ -1420,7 +1560,7 @@ bool prefiller::job_finish_chunk(target & t, pf_job & j, bool & done, std::strin
     model::prompt_path & pp = j.lane == 0 ? *pp_ : *pp2_;
     // MUP2: the chunk commits its last piece's version (the halves' 1 or 2)
     if (!pp.check_errors(err) || !t.prompt_commit(ch.rows, model::prompt_last_version(j.pc), err) ||
-        !pp.publish(j.pc, err)) {
+        !pp.publish(j.pc, err) || (m_->win.head && !check_prompt_rows(pp, j.pc, t, err))) {
         return false;
     }
     ++j.stats.rounds;

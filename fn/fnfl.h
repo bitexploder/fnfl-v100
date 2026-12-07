@@ -36,6 +36,8 @@ struct fnfl_config {
     // once loaded; it expires when the engineer decides lazy residency keeps the warm as its only path
     bool        ple_warm = true;
     int32_t spec_d = 2;       // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
+    bool edit_lookup = false; // opt in to short prompt lookup on the single-slot greedy text path
+    bool edit_burst = false;  // opt in to gated wide bursts on compatible resident TP
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
     // SP2's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it
@@ -171,19 +173,20 @@ struct fnfl_model_meta {
     int32_t pool_page_cells = 0;
 };
 
-// one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation
+inline constexpr int32_t FNFL_STEP_OUTPUT_TOKENS = 64;
+// one step's result: normally 1-5 tokens (SP2), or a wide burst, and whether the slot's generation ended (an end-of-generation
 // token)
 struct fnfl_step_result {
-    int32_t tokens[5] = {};
+    int32_t tokens[FNFL_STEP_OUTPUT_TOKENS] = {};
     int32_t n_tokens = 0;
     bool end = false;
     // GLFL16 thinking budget: the reasoning tokens tokens[i] added to the request's count (think_add[i]; 0 when the
     // request named no reasoning sequences) and whether the budget forced it (bit i of think_forced: a token of the
     // message, of the forced close's lead, of the closing sequence or of the forced close's tail)
-    int32_t think_add[5] = {};
-    uint32_t think_forced = 0;
+    int32_t think_add[FNFL_STEP_OUTPUT_TOKENS] = {};
+    uint64_t think_forced = 0;
     // IFR1 R3: the reasoning tokens tokens[i] added past the budget to finish a UTF-8 character (not counted in it)
-    int32_t think_extra[5] = {};
+    int32_t think_extra[FNFL_STEP_OUTPUT_TOKENS] = {};
 };
 
 // IFR1 R3: a token's entry in fnfl_sampling::think_utf8 from its bytes (as the shell renders it); 0 for whole UTF-8
