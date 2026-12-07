@@ -26,6 +26,7 @@ public:
         prompt_.clear();
         cursor_.reset();
         cooldown_ = 0;
+        verified_ = 0;
         if (!prompt || size < 5) return;
         prompt_.assign(prompt, prompt + size);
         for (size_t i = 3; i + 1 < size; ++i) {
@@ -60,7 +61,27 @@ public:
         if (accepted < 2) cooldown_ = 3;
     }
 
-    void fallback() { if (cooldown_ > 0) --cooldown_; }
+    void fallback() {
+        if (cooldown_ > 0) --cooldown_;
+        verified_ = 0;
+    }
+
+    void observe_verified(const proposal & p, int32_t accepted, const int32_t * output, int32_t count) {
+        observe(p, accepted);
+        if (p.count < 2 || accepted != p.count || count != accepted + 1 ||
+            p.start + size_t(count) > prompt_.size() ||
+            !std::equal(output, output + count, prompt_.data() + p.start)) {
+            verified_ = 0;
+            return;
+        }
+        if (p.start != next_verified_) verified_ = 0;
+        verified_ = std::min(64, verified_ + count);
+        next_verified_ = p.start + count;
+    }
+
+    bool wide_ready(const proposal & p) const {
+        return p.count >= 2 && verified_ >= 12 && p.start == next_verified_;
+    }
 
     std::vector<int32_t> extend(const proposal & p, int32_t limit) const {
         std::vector<int32_t> out;
@@ -93,6 +114,8 @@ private:
     std::vector<int32_t> prompt_;
     std::optional<size_t> cursor_;
     int32_t cooldown_ = 0;
+    int32_t verified_ = 0;
+    size_t next_verified_ = 0;
 };
 
 } // namespace fn::runtime

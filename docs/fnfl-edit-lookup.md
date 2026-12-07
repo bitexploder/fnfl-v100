@@ -2,7 +2,11 @@
 
 Launch `llama-server` with `--fnfl-edit-lookup` to enable the short lookup path. Compare the **same** binary without the flag. Use a single slot, text-only greedy requests, no explicit reasoning token budget, and disable thinking in the chat template for the edit benchmarks. Keep the base/draft weights, MTP depth, and context the same. The `FNFL edit lookup:` request log reports rounds, proposals and accepted proposals. `--fnfl-check-state` additionally traces `kind lookup` and `d`/`a` counts; take timing with state checks off in both arms.
 
-The committed prompt is indexed at request start. A match on the latest three tokens can propose 2–4 tokens from the prompt, favouring a forward cursor near the last accepted copy. The existing target verifier and MTP catch-up still run. Misses fall back to MTP; fewer than two accepted proposals back off for three rounds. Nothing is copied into the output without verification. This does not implement the 32–256-row prefill verifier in [DankAttn](https://github.com/Dankpaws/DankAttn) or promise identical token IDs in the presence of batch-shape numerical differences.
+The committed prompt is indexed at request start. A match on the latest three tokens can propose 2–4 tokens from the prompt, favouring a forward cursor near the last accepted copy. The existing target verifier and MTP catch-up still run. Misses fall back to MTP; fewer than two accepted proposals back off for three rounds. Nothing is copied into the output without verification.
+
+Opt in to native wide verification with `--fnfl-edit-burst` (implies short lookup). On compatible resident two-card single-slot greedy text, it tries one 48-row prefill burst per request, only after at least 12 verified contiguous copied tokens and with 47 source proposals available. A full hit publishes directly; a partial hit replays the accepted input prefix, then normal decoding resumes. The configurable 32–256-row scaling in [DankAttn](https://github.com/Dankpaws/DankAttn) is not implemented. Batch-shape numerical differences can still affect greedy decisions; this is experimental, not a guarantee of universal output parity.
+
+On the short tuning fixtures, gated wide versus short-only preserved exact IDs and stop types across all 15 measured pairs. Markdown: 224.36 → 257.78 tok/s; YAML: 219.80 → 219.75; fresh prose: 144.22 → 144.15. Raw logs: `~/reports/fnfl-burst-ab-20261207-165316/`. These fixtures tuned the gate; held-out longer edits, cached follow-ups, and stop handling need independent validation.
 
 Host-only matcher test from the repo root:
 

@@ -1089,13 +1089,16 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
     bool committed = false;
     if (p.count >= 2 && !x.shadow_tried) {
         const char * mode = std::getenv("FNFL_TEST_LIVE_BURST");
+        const bool gated = c_.edit_burst && !m_->single && !m_->kv_host && m_->pool == nullptr && m_->win.whole() &&
+                           t.card(0).c.ex_service == nullptr && t.draft_n() == t.slot().n && x.edit.wide_ready(p);
         const bool inject_cut = mode && std::string(mode) == "commit-cut";
-        const bool replay = inject_cut || (mode && std::string(mode) == "commit");
-        if (mode && (replay || (mode[0] == '1' && mode[1] == '\0'))) {
-            auto props = x.edit.extend(p, std::min(63, b - 1));
+        const bool replay = gated || inject_cut || (mode && std::string(mode) == "commit");
+        if (replay || (mode && mode[0] == '1' && mode[1] == '\0')) {
+            constexpr int32_t gated_drafts = 47;
+            auto props = x.edit.extend(p, std::min(gated ? gated_drafts : 63, b - 1));
             props.erase(std::find_if(props.begin(), props.end(), [&](int32_t id) { return is_eog(stop, id); }),
                         props.end());
-            if (props.size() >= 16) {
+            if (props.size() >= (gated ? size_t(gated_drafts) : 16u)) {
                 x.shadow_tried = true;
                 if (inject_cut) props[2] = props[2] == 0 ? 1 : 0;
                 const auto start = clk::now();
@@ -1146,7 +1149,7 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         ran = step_rest(t, b, stop, start, s, err_);
         if (ran) {
             --s.waits;
-            x.edit.observe(p, s.n_out - 1);
+            x.edit.observe_verified(p, s.a, s.out, s.n_out);
         }
     } else if (ran && !committed) {
         if (edit) x.edit.fallback();

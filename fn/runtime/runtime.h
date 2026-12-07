@@ -134,6 +134,7 @@ struct engine_config {
     float min_p = 0.05f;
     int32_t spec_d = spec_d_default; // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
     bool edit_lookup = false;
+    bool edit_burst = false;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
