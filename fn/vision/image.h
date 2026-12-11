@@ -24,13 +24,13 @@ constexpr int64_t max_pixels  = int64_t(max_tokens) * align * align;  // 4,194,3
 constexpr int32_t max_patches = max_tokens * merge * merge;           // 16,384
 
 // The request limits for untrusted input (VIS1's decisions): 20 MB encoded an image, 50 megapixels decoded, checked
-// from the header before any pixel is decoded, and 8 images a request. 46000 is the widest side the reference
+// from the header before any pixel is decoded, and 16 images a request (F16P3: the server cap, issue #4). 46000 is the widest side the reference
 // represents.
 struct limits {
     int64_t max_bytes   = 20000000;
     int64_t max_decoded = 50000000;
     int32_t max_side    = 46000;
-    int32_t max_images  = 8;
+    int32_t max_images  = 16;
 };
 
 enum class status : int32_t {

@@ -1,4 +1,5 @@
 #include "fn/kernels/dense/dense_prompt.h"
+#include "fn/vision/borrow.h"
 #include "fn/vision/encoder.h"
 #include "fn/vision/kernels.h"
 #include "fn/vision/vision_ref.h"
@@ -405,7 +406,10 @@ int run_encoder(const std::string &              mmproj,
                 int32_t                          device,
                 int32_t                          threads,
                 bool                             fp64) {
-    (void) fp64;
+    // FNFL_VISION_FP64: the self-compute knob (window w210): with no .fp64.bin fixture on file,
+    // compute the FP64 reference on-card instead of skipping the judgement
+    static const bool self_fp64 = std::getenv("FNFL_VISION_FP64") != nullptr;
+    fp64 = fp64 || self_fp64;
     host_weights w;
     std::string  err;
     range_report rr;
@@ -507,6 +511,193 @@ int run_encoder(const std::string &              mmproj,
     }
     std::printf("encoder: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
+}
+
+namespace {
+
+size_t free_bytes() {
+    size_t f = 0, t = 0;
+    cudaMemGetInfo(&f, &t);
+    return f;
+}
+
+// the card's free memory is back where it was (a stream's own bytes allowed: 2 MiB)
+bool back_to(size_t before) {
+    const size_t now = free_bytes();
+    return now + (size_t(2) << 20) >= before;
+}
+
+struct pinned {
+    void * p = nullptr;
+
+    explicit pinned(size_t n) {
+        if (cudaMallocHost(&p, n) != cudaSuccess) {
+            p = nullptr;
+        }
+    }
+
+    ~pinned() {
+        if (p != nullptr) {
+            cudaFreeHost(p);
+        }
+    }
+
+    pinned(const pinned &)             = delete;
+    pinned & operator=(const pinned &) = delete;
+};
+
+int route_fails = 0;
+
+void route_expect(bool ok, const std::string & behavior) {
+    std::printf("routes: %s %s\n", ok ? "PASS" : "FAIL", behavior.c_str());
+    route_fails += ok ? 0 : 1;
+}
+
+}  // namespace
+
+int run_routes(const std::string & mmproj, const std::string & image, int32_t device,
+               const std::vector<std::string> & extra) {
+    host_weights w;
+    std::string  err;
+    range_report rr;
+    if (!load_host(mmproj, w, err) || !range_check(w, rr) || cudaSetDevice(device) != cudaSuccess) {
+        std::printf("routes: %s\n", err.empty() ? "the range check or the device failed" : err.c_str());
+        return 1;
+    }
+    const std::vector<uint8_t> bytes = read_file(image);
+    prepared                   p;
+    if (prepare(bytes.data(), bytes.size(), limits(), p) != status::ok) {
+        std::printf("routes: cannot prepare %s\n", image.c_str());
+        return 1;
+    }
+    route_fails         = 0;
+    const int32_t T     = p.nx * p.ny;
+    const int32_t maxp  = std::max(4, p.gw * p.gh);
+    const size_t  share = weight_bytes(0, blocks, true, true);
+    const size_t  rows  = size_t(T) * out_width;
+    cudaFree(nullptr);
+    dbuf               dout(rows * 4);
+    std::vector<float> resident, host, stream;
+
+    // the resident route: the share converted and uploaded (as the default serving path), its exact bytes saved
+    pinned saved(share);
+    {
+        const size_t   idle = free_bytes();
+        device_weights dw;
+        encoder        enc;
+        const bool     ok = dw.upload(w, device, 0, blocks, true, true, err) && enc.init(device, maxp, err) &&
+                        enc.encode(dw, p, dout.as<float>()) && enc.sync() && down(resident, dout.p, rows) &&
+                        saved.p != nullptr && dw.copy_to_host(saved.p, err);
+        if (!ok) {
+            std::printf("routes: the resident route: %s\n", err.empty() ? enc.error() : err.c_str());
+            return 1;
+        }
+        // measured (cudaMemGetInfo): what the resident route keeps on the card between images; the host routes keep 0
+        std::printf("routes: the resident route holds %.1f MiB on the card between images (weights %.1f MiB and the "
+                    "encoder's scratch; measured)\n",
+                    double(idle - free_bytes()) / 1048576.0, double(share) / 1048576.0);
+    }
+    const size_t scratch = plan_scratch(maxp, 1024).total;  // the host route's default chunk
+    pinned       staging(patch_stage_bytes(maxp));
+
+    // the host route: one flat copy of the saved bytes into a borrowed arena, placed
+    size_t before = free_bytes();
+    {
+        borrow_set     bs;
+        device_weights dw;
+        encoder        enc;
+        const bool     ok =
+            bs.take(0, device, share, scratch, err) &&
+            cudaMemcpy(bs.weights(0), saved.p, share, cudaMemcpyHostToDevice) == cudaSuccess &&
+            dw.place(device, 0, blocks, true, true, bs.weights(0), err) &&
+            enc.init(device, maxp, err, 1024, bs.scratch(0), static_cast<float *>(staging.p)) &&
+            enc.encode(dw, p, dout.as<float>()) && enc.sync() && down(host, dout.p, rows);
+        route_expect(ok, "the host route encodes the image from a borrowed arena " + err);
+        enc.release();
+        bs.free_all();
+    }
+    route_expect(host == resident, "the host route's rows equal the resident route's, bitwise (" +
+                                       std::to_string(T) + " rows of " + std::to_string(out_width) + ")");
+    route_expect(back_to(before), "the host route's borrowed arena and scratch go back to the card");
+
+    // the stream route: one block's stage at a time in a rotating arena, as vision_service::advance runs it. One
+    // cycle: borrow, place, encode q, give everything back (the server's per-image run)
+    const stage_plan S      = plan_stages(0, blocks, true, true);
+    const auto       stream_cycle = [&](const prepared & q, std::vector<float> & out) {
+        const int32_t qmaxp   = std::max(4, q.gw * q.gh);
+        const size_t  qrows   = size_t(q.nx * q.ny) * out_width;
+        const size_t  qscratch = plan_scratch(qmaxp, 1024).total;
+        pinned        qstaging(patch_stage_bytes(qmaxp));
+        dbuf          qout(qrows * 4);
+        borrow_set    bs;
+        device_weights dw;
+        encoder        enc;
+        bool ok = bs.take(0, device, S.arena, qscratch, err) &&
+                  dw.place_stages(device, 0, blocks, true, true, bs.weights(0), S, err) &&
+                  enc.init(device, qmaxp, err, 1024, bs.scratch(0), static_cast<float *>(qstaging.p));
+        const auto stage = [&](size_t i) {
+            cudaStream_t    s = static_cast<cudaStream_t>(enc.stream());
+            uint8_t *       a = static_cast<uint8_t *>(bs.weights(0));
+            const uint8_t * h = static_cast<const uint8_t *>(saved.p);
+            const stage_span & x = S.stage[i];
+            return cudaStreamSynchronize(s) == cudaSuccess &&
+                   cudaMemcpyAsync(a, h + x.lo1, x.hi1 - x.lo1, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                   (x.hi2 == x.lo2 ||
+                    cudaMemcpyAsync(a + (x.hi1 - x.lo1), h + x.lo2, x.hi2 - x.lo2, cudaMemcpyHostToDevice, s) ==
+                        cudaSuccess);
+        };
+        for (int32_t b = 0; ok && b < blocks; ++b) {
+            ok = stage(size_t(b)) && (b != 0 || enc.embed(dw, q)) && enc.run_blocks(dw, b, b + 1);
+        }
+        ok = ok && stage(S.merger_stage()) && enc.merge(dw, qout.as<float>()) && enc.sync() && down(out, qout.p, qrows);
+        enc.release();
+        bs.free_all();
+        return ok;
+    };
+    before                  = free_bytes();
+    const size_t stream_base = before;
+    route_expect(stream_cycle(p, stream), "the stream route encodes the image one block's stage at a time " + err);
+    std::printf("routes: the stream route's arena is %.1f MiB of the %.1f MiB share\n", double(S.arena) / 1048576.0,
+                double(share) / 1048576.0);
+    route_expect(stream == resident, "the stream route's rows equal the resident route's, bitwise");
+    route_expect(back_to(before), "the stream route's borrowed arena and scratch go back to the card");
+
+    // the server's run of images: every further image (other shapes) through a whole stream cycle, twice; each
+    // cycle gives the card back to where the first stream route began
+    for (const std::string & more : extra) {
+        const std::vector<uint8_t> mb = read_file(more);
+        prepared                   q;
+        if (prepare(mb.data(), mb.size(), limits(), q) != status::ok) {
+            route_expect(false, "cannot prepare " + more);
+            continue;
+        }
+        std::vector<float> r1, r2;
+        const bool         ok1 = stream_cycle(q, r1);
+        const long long    d1  = (long long) stream_base - (long long) free_bytes();
+        const bool         ok2 = stream_cycle(q, r2);
+        const long long    d2  = (long long) stream_base - (long long) free_bytes();
+        std::printf("routes: %s (%d x %d tokens): the card holds %+.1f and %+.1f MiB after its two cycles "
+                    "(measured)\n",
+                    base_of(more).c_str(), q.nx, q.ny, double(d1) / 1048576.0, double(d2) / 1048576.0);
+        route_expect(ok1 && ok2 && r1 == r2, base_of(more) + ": two stream cycles encode the same rows " + err);
+        route_expect(back_to(stream_base), base_of(more) + ": after its cycles the card is back where the first "
+                                                           "stream route began");
+    }
+
+    // s5: a borrow that fails part way frees what it took
+    before = free_bytes();
+    {
+        borrow_set   bs;
+        const size_t huge = size_t(1) << 40;
+        const bool   first = bs.take(0, device, share, scratch, err);
+        const bool   second = bs.take(1, device, share, huge, err);  // its scratch cannot be had
+        route_expect(first && !second && bs.held(0) == share + scratch && bs.held(1) == share,
+                     "a borrow whose second card's scratch fails still holds both arenas it took");
+        bs.free_all();
+        route_expect(!bs.any() && back_to(before), "freeing that borrow gives the card back every byte it took");
+    }
+    std::printf("routes: %s (%d failures)\n", route_fails ? "FAIL" : "PASS", route_fails);
+    return route_fails ? 1 : 0;
 }
 
 int run_cap(const std::string & mmproj, const std::string & image, int32_t device) {

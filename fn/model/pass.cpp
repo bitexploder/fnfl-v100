@@ -323,12 +323,32 @@ fn::hc::up2_q8_args head_q8_up_args(const pass_card & p, const fn::hc::sub_args 
     return a;
 }
 
+fn::hc::down2_args head_f16_down_args(const pass_card & p, const fn::hc::sub_args & h) {
+    fn::hc::down2_args a;
+    a.d          = { p.head.w_down, h.hres, h.hx, h.hpost, h.gamma, p.carry, p.head_mom };
+    a.hc_peer    = h.hc_peer;
+    a.hc_reset   = h.hc_reset;
+    a.hmix_reset = h.hmix_reset;
+    return a;
+}
+
+fn::hc::up2_args head_f16_up_args(const pass_card & p, const fn::hc::sub_args & h) {
+    return { p.head.w_up, p.head_mom,  h.hc_ring,      p.carry, h.gamma, nullptr,
+             h.hmix_own,  h.hmix_peer, p.c.ws.hc_runs, h.err,   h.card };
+}
+
 }  // namespace
 
 bool head_q8_sub(const pass_card & p, const fn::hc::sub_args & h, int32_t rows, int32_t part, void * stream) {
     const auto st = static_cast<cudaStream_t>(stream);
     return part == 0 ? fn::hc::head_down2_q8(rows, head_q8_down_args(p, h), st) :
                        fn::hc::head_up2_q8(rows, head_q8_up_args(p, h), st);
+}
+
+bool head_f16_sub(const pass_card & p, const fn::hc::sub_args & h, int32_t rows, int32_t part, void * stream) {
+    const auto st = static_cast<cudaStream_t>(stream);
+    return part == 0 ? fn::hc::head_down2_f16(rows, head_f16_down_args(p, h), st) :
+                       fn::hc::head_up2_f16(rows, head_f16_up_args(p, h), st);
 }
 
 namespace {
@@ -346,7 +366,9 @@ bool head_part(pass_card & p, int32_t rows, int32_t part, const use_counters & u
     const int32_t s = hc_slot_of(u, u.sub);
     const std::vector<decision_part> dp = decision_parts(o);
     bool ok = false;
-    if ((part == 0 || part == 1) && p.head.q8_down != nullptr) {
+    if ((part == 0 || part == 1) && p.head.f16) {
+        ok = head_f16_sub(p, head_sub_args(p, u), rows, part, p.c.stream);
+    } else if ((part == 0 || part == 1) && p.head.q8_down != nullptr) {
         ok = head_q8_part(p, rows, part, u);
     } else if (part == 0 || part == 1) {
         if (fused && part == 1) {
@@ -461,8 +483,9 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
             p.head.q8_down = hdw;
             p.head.q8_up   = huw;
         } else {
-            p.head.w_down = reinterpret_cast<const uint16_t *>(hdw);  // BF16
+            p.head.w_down = reinterpret_cast<const uint16_t *>(hdw);  // BF16 or F16
             p.head.w_up   = reinterpret_cast<const uint16_t *>(huw);
+            p.head.f16    = hd >= 0 && std::strcmp(m.tp(hd).format, "F16") == 0;
         }
         p.head.gamma  = reinterpret_cast<const float *>(tensor_ptr(m, "output_hc_norm.weight", card, err));
         p.out_w       = tensor_ptr(m, "output.weight", card, err);
@@ -486,18 +509,19 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
         }
         return q;
     };
-    uint8_t * round = part(rc, "round descriptor and state");
+    uint8_t * round  = part(rc, "round descriptor and state");
     uint8_t * commit = part(rc, "commit error list");
-    uint8_t * ple_e = part(rc, "PLE upload slot (B <= 5)");
-    uint8_t * ple_ws = part(rc, "PLE workspace");
-    uint8_t * emb = part(rc, "embedding boundary (B <= 5)");
-    uint8_t * carry = part(rc, "hidden carry (FC-HEAD3, B <= 5)");
-    uint8_t * head = part(rc, "head activations (B <= 5)");
-    uint8_t * logits = part(rc, "logits (B <= 5)");
-    uint8_t * gw = part(rc, "greedy work");
+    uint8_t * ple_e  = win.ple() ? part(rc, "PLE upload slot (B <= 5)") : nullptr;
+    uint8_t * ple_ws = win.ple() ? part(rc, "PLE workspace") : nullptr;
+    uint8_t * emb    = part(rc, "embedding boundary (B <= 5)");
+    uint8_t * carry  = part(rc, "hidden carry (FC-HEAD3, B <= 5)");
+    uint8_t * head   = win.head ? part(rc, "head activations (B <= 5)") : nullptr;
+    uint8_t * logits = win.head ? part(rc, "logits (B <= 5)") : nullptr;
+    uint8_t * gw     = win.head ? part(rc, "greedy work") : nullptr;
     uint8_t * hist   = win.ple() ? part(conv, "L1 PLE") : nullptr;  // TTTS1: the PLE history with layer 1
-    if (round == nullptr || commit == nullptr || ple_e == nullptr || ple_ws == nullptr || emb == nullptr ||
-        carry == nullptr || head == nullptr || logits == nullptr || gw == nullptr || (win.ple() && hist == nullptr)) {
+    if (round == nullptr || commit == nullptr || emb == nullptr || carry == nullptr ||
+        (win.ple() && (ple_e == nullptr || ple_ws == nullptr || hist == nullptr)) ||
+        (win.head && (head == nullptr || logits == nullptr || gw == nullptr))) {
         return false;
     }
     p.desc = reinterpret_cast<fn::round::desc *>(round);
@@ -511,50 +535,55 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
     p.emb_hx = reinterpret_cast<float *>(emb + align256(int64_t(round_rows) * 4 * F * 4) +
                                          align256(int64_t(round_rows) * 4 * 4));
     p.carry = reinterpret_cast<float *>(carry);
-    p.head_mom = reinterpret_cast<float *>(head);
-    // the reservation's two buffers after the moments ([5][1280] and [5][2560] F32) held the head's mixed row until
-    // HC3, which writes it into X-HMIX; they stay reserved, unused, until the reservation is revised
-    p.pair_own = reinterpret_cast<uint32_t *>(head + align256(int64_t(round_rows) * fn::hc::n_mom * 4) +
-                                              align256(int64_t(round_rows) * F * 4) +
-                                              align256(int64_t(round_rows) * 2 * F * 4));
-    p.logits = reinterpret_cast<float *>(logits);
-    p.greedy_work = gw;
-    // SM1: the sampler's buffers and slots
-    const reserved_class * sc = m.state_class("sampler (SM1)");
-    uint8_t * sp = part(sc, "sampler params and record");
-    uint8_t * sb = part(sc, "logit bias table");
-    uint8_t * scn = part(sc, "penalty counts");
-    uint8_t * sr = part(sc, "penalty ring");
-    uint8_t * sql = part(sc, "retained q lists");
-    uint8_t * sqs = part(sc, "retained q shards");
-    uint8_t * sw = part(sc, "sampler workspace");
-    if (sp == nullptr || sb == nullptr || scn == nullptr || sr == nullptr || sql == nullptr || sqs == nullptr ||
-        sw == nullptr) {
-        return false;
+    if (win.head) {
+        p.head_mom = reinterpret_cast<float *>(head);
+        // KVM1: dead pre-HC3 buffers dropped; pair_own immediately follows head_mom
+        p.pair_own = reinterpret_cast<uint32_t *>(head + align256(int64_t(round_rows) * fn::hc::n_mom * 4));
+        p.logits = reinterpret_cast<float *>(logits);
+        p.greedy_work = gw;
+        // SM1: the sampler's buffers and slots
+        const reserved_class * sc = m.state_class("sampler (SM1)");
+        uint8_t * sp = part(sc, "sampler params and record");
+        uint8_t * sb = part(sc, "logit bias table");
+        uint8_t * scn = part(sc, "penalty counts");
+        uint8_t * sr = part(sc, "penalty ring");
+        uint8_t * sql = part(sc, "retained q lists");
+        uint8_t * sqs = part(sc, "retained q shards");
+        uint8_t * sw = part(sc, "sampler workspace");
+        if (sp == nullptr || sb == nullptr || scn == nullptr || sr == nullptr || sql == nullptr || sqs == nullptr ||
+            sw == nullptr) {
+            return false;
+        }
+        fn::samp::card_view & sv = p.samp;
+        sv.card = card;
+        sv.prm = reinterpret_cast<fn::samp::params *>(sp);
+        sv.rec = reinterpret_cast<fn::samp::record *>(sp + align256(sizeof(fn::samp::params)));
+        sv.bias = reinterpret_cast<float *>(sb);
+        sv.counts = reinterpret_cast<uint32_t *>(scn);
+        sv.ring = reinterpret_cast<int32_t *>(sr);
+        sv.q_list = reinterpret_cast<fn::samp::qlist *>(sql);
+        sv.q_shard = reinterpret_cast<float *>(sqs);
+        sv.work = sw;
+        sv.err = p.c.rings->err(card);
+        for (int32_t q = 0; q < 2; ++q) {
+            sv.a_own[q] = p.c.rings->slot(card, fn::xchg::msg::samp_a, q);
+            sv.a_peer[q] = p.c.rings->slot(1 - card, fn::xchg::msg::samp_a, q);
+            sv.b_own[q] = p.c.rings->slot(card, fn::xchg::msg::samp_b, q);
+            sv.b_peer[q] = p.c.rings->slot(1 - card, fn::xchg::msg::samp_b, q);
+            sv.c_own[q] = p.c.rings->slot(card, fn::xchg::msg::samp_c, q);
+            sv.c_peer[q] = p.c.rings->slot(1 - card, fn::xchg::msg::samp_c, q);
+            sv.d_own[q] = p.c.rings->slot(card, fn::xchg::msg::samp_d, q);
+            sv.d_peer[q] = p.c.rings->slot(1 - card, fn::xchg::msg::samp_d, q);
+        }
+        sv.x_own = p.c.rings->slot(card, fn::xchg::msg::samp_x, 0);
+        sv.x_peer = p.c.rings->slot(1 - card, fn::xchg::msg::samp_x, 0);
+    } else {
+        p.head_mom = nullptr;
+        p.pair_own = nullptr;
+        p.logits = nullptr;
+        p.greedy_work = nullptr;
+        p.samp = fn::samp::card_view();
     }
-    fn::samp::card_view & sv = p.samp;
-    sv.card = card;
-    sv.prm = reinterpret_cast<fn::samp::params *>(sp);
-    sv.rec = reinterpret_cast<fn::samp::record *>(sp + align256(sizeof(fn::samp::params)));
-    sv.bias = reinterpret_cast<float *>(sb);
-    sv.counts = reinterpret_cast<uint32_t *>(scn);
-    sv.ring = reinterpret_cast<int32_t *>(sr);
-    sv.q_list = reinterpret_cast<fn::samp::qlist *>(sql);
-    sv.q_shard = reinterpret_cast<float *>(sqs);
-    sv.work = sw;
-    sv.err = p.c.rings->err(card);
-    for (int32_t q = 0; q < 2; ++q) {
-        sv.a_own[q] = p.c.rings->slot(card, fn::xchg::msg::samp_a, q);
-        sv.a_peer[q] = p.c.rings->slot(1 - card, fn::xchg::msg::samp_a, q);
-        sv.b_own[q] = p.c.rings->slot(card, fn::xchg::msg::samp_b, q);
-        sv.b_peer[q] = p.c.rings->slot(1 - card, fn::xchg::msg::samp_b, q);
-        sv.c_own[q] = p.c.rings->slot(card, fn::xchg::msg::samp_c, q);
-        sv.c_peer[q] = p.c.rings->slot(1 - card, fn::xchg::msg::samp_c, q);
-        sv.d_own[q] = p.c.rings->slot(card, fn::xchg::msg::samp_d, q);
-        sv.d_peer[q] = p.c.rings->slot(1 - card, fn::xchg::msg::samp_d, q);
-    }
-    sv.x_own = p.c.rings->slot(card, fn::xchg::msg::samp_x, 0);
-    sv.x_peer = p.c.rings->slot(1 - card, fn::xchg::msg::samp_x, 0);
     p.host_ring = host_ring;
     p.flag = flag;
     p.done = done;
@@ -584,12 +613,15 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
            cuda_ok(cudaMemcpy(p.rstate, &st, sizeof(st), cudaMemcpyHostToDevice), "round state", err) &&
            cuda_ok(cudaMemset(p.desc, 0, sizeof(fn::round::desc)), "descriptor", err) &&
            cuda_ok(cudaMemset(p.c.ws.zero, 0, size_t(layer_max_rows) * F * 4), "zero", err) &&
-           cuda_ok(cudaMemset(p.greedy_work, 0, fn::head::greedy_work_bytes()), "greedy work", err) &&
-           (fn::ple::prepare(p.ple_ws) ? true : fail(err, "ple prepare")) &&
-           cuda_ok(cudaMemset(sql, 0, size_t(fn::samp::max_drafts) * sizeof(fn::samp::qlist)), "q lists", err) &&
-           cuda_ok(cudaMemset(sqs, 0, size_t(fn::samp::max_drafts) * fn::samp::n_card * 4), "q shards", err) &&
-           (fn::samp::prepare(sv, stream) ? true : fail(err, "sampler prepare")) &&
-           (fn::samp::load_window(sv, 0, {}, stream) ? true : fail(err, "sampler record")) &&
+           (!win.head || cuda_ok(cudaMemset(p.greedy_work, 0, fn::head::greedy_work_bytes()), "greedy work", err)) &&
+           (!win.ple() || (fn::ple::prepare(p.ple_ws) ? true : fail(err, "ple prepare"))) &&
+           (!win.head ||
+            (cuda_ok(cudaMemset(p.samp.q_list, 0, size_t(fn::samp::max_drafts) * sizeof(fn::samp::qlist)), "q lists",
+                     err) &&
+             cuda_ok(cudaMemset(p.samp.q_shard, 0, size_t(fn::samp::max_drafts) * fn::samp::n_card * 4), "q shards",
+                     err) &&
+             (fn::samp::prepare(p.samp, stream) ? true : fail(err, "sampler prepare")) &&
+             (fn::samp::load_window(p.samp, 0, {}, stream) ? true : fail(err, "sampler record")))) &&
            cuda_ok(cudaDeviceSynchronize(), "pass init", err);
 }
 
@@ -698,7 +730,7 @@ step_status pass_pair_enqueue(pass_card * const p[2], int32_t rows, const pass_o
     // ME12: on one device and stream the head HC's four phase launches are one (hc::head_pair) at part 0; the scratch
     // is card 0's ws.mom[1], which the target's BF16 layers leave unused (layer.cpp hc_pair_phase)
     const bool hc_pair = p[0]->c.device == p[1]->c.device && p[0]->c.stream != nullptr &&
-                         p[0]->c.stream == p[1]->c.stream && p[0]->head.q8_down == nullptr;
+                         p[0]->c.stream == p[1]->c.stream && p[0]->head.q8_down == nullptr && !p[0]->head.f16;
     for (int32_t part = 0; part < n_head_parts(o); ++part) {
         if (hc_pair && part < 2) {
             if (part == 0 && !head_pair_part(p, rows, u, err)) {
@@ -799,10 +831,10 @@ bool pass_lane_init(const pass_card & slot, const fn::xchg::joint_rings & jr, in
 
 namespace {
 
-// the joint pass's checks (lanes 2..4, each lane's options the whole model without records), j's lanes at the passes'
+// the joint pass's checks (lanes 2..8, each lane's options the whole model without records), j's lanes at the passes'
 bool joint_begin(joint_pass & jp, std::string & err) {
     if (jp.lanes < 2 || jp.lanes > fn::xchg::max_lanes || jp.j.rows < 2 || jp.j.rows > layer_max_rows) {
-        return fail(err, "joint pass: lanes outside 2 .. 4 or rows (R = d + 1) outside 2 .. 5");
+        return fail(err, "joint pass: lanes outside 2 .. 8 or rows (R = d + 1) outside 2 .. 5");
     }
     jp.j.lanes = jp.lanes;
     const pass_options & o0    = *jp.o[0];
@@ -872,6 +904,21 @@ bool joint_head_hc(joint_pass & jp, int32_t mode, const use_counters & u, std::s
         return false;
     }
     const auto st = jp.lane[0]->c.stream;
+    if (jp.lane[0]->head.f16) {
+        fn::hc::down2_args d[fn::xchg::max_lanes];
+        fn::hc::up2_args   up[fn::xchg::max_lanes];
+        for (int32_t k = 0; k < jp.lanes; ++k) {
+            d[k]  = head_f16_down_args(*jp.lane[k], ha[k]);
+            up[k] = head_f16_up_args(*jp.lane[k], ha[k]);
+        }
+        if ((mode & 1) != 0 && !fn::hc::head_down2_f16_lanes(jp.lanes, jp.j.rows, d, st)) {
+            return fail(err, "head hc f16 down lanes");
+        }
+        if ((mode & 2) != 0 && !fn::hc::head_up2_f16_lanes(jp.lanes, jp.j.rows, up, st)) {
+            return fail(err, "head hc f16 up lanes");
+        }
+        return true;
+    }
     if (jp.lane[0]->head.q8_down != nullptr) {
         fn::hc::down2_q8_args d[fn::xchg::max_lanes];
         fn::hc::up2_q8_args   up[fn::xchg::max_lanes];

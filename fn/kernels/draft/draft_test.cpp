@@ -1067,6 +1067,223 @@ bool test_eh(int32_t dev, tally & t) {
     return ok;
 }
 
+// ---- KVM1 Stage 2A: Q8 draft KV (dense + sparse) ----
+
+bool test_attn_q8(int32_t dev0, int32_t dev1, bool san, tally & t) {
+    const int32_t max_n = san ? 4096 : 32768;
+    const int32_t cells = max_n + 16;
+    const int32_t scale_stride = 64, scale_col = 48; // ordinal 12 inside target KV scale part
+    float f16_tbl[65536];
+    for (uint32_t u = 0; u < 65536; ++u) {
+        f16_tbl[u] = from_f16(static_cast<uint16_t>(u));
+    }
+    rng r{0x44415138ull};
+    std::vector<float> q_norm, k_norm;
+    r.fill(q_norm, HD, 0.3f, 1.8f);
+    r.fill(k_norm, HD, 0.3f, 1.8f);
+    std::vector<int8_t> mk(size_t(cells) * HD), mv(size_t(cells) * HD);
+    std::vector<uint16_t> mks(size_t(cells) * scale_stride, 0), mvs(size_t(cells) * scale_stride, 0);
+    for (int32_t c = 0; c < cells; ++c) {
+        const float boost = (c >= 1000 && c < 1003) ? 6.0f : 1.0f;
+        for (int32_t g = 0; g < 4; ++g) {
+            float kmax = 0.0f, vmax = 0.0f, kv[64], vv[64];
+            for (int32_t e = 0; e < 64; ++e) {
+                kv[e] = r.uniform(-2.0f, 2.0f) * boost;
+                vv[e] = r.uniform(-1.5f, 1.5f);
+                kmax = std::max(kmax, std::fabs(kv[e]));
+                vmax = std::max(vmax, std::fabs(vv[e]));
+            }
+            const uint16_t ks = f16_rn(kmax / 127.0f), vs = f16_rn(vmax / 127.0f);
+            mks[size_t(c) * scale_stride + scale_col + g] = ks;
+            mvs[size_t(c) * scale_stride + scale_col + g] = vs;
+            const float ksf = f16_tbl[ks], vsf = f16_tbl[vs];
+            for (int32_t e = 0; e < 64; ++e) {
+                const int32_t ki = ksf > 0.0f ? int32_t(std::nearbyint(kv[e] / ksf)) : 0;
+                const int32_t vi = vsf > 0.0f ? int32_t(std::nearbyint(vv[e] / vsf)) : 0;
+                mk[size_t(c) * HD + g * 64 + e] = static_cast<int8_t>(std::max(-127, std::min(127, ki)));
+                mv[size_t(c) * HD + g * 64 + e] = static_cast<int8_t>(std::max(-127, std::min(127, vi)));
+            }
+        }
+    }
+    struct qcard {
+        int32_t dev = 0;
+        cudaStream_t st = nullptr;
+        dev_buf<int8_t> kc, vc;
+        dev_buf<uint16_t> ks, vs;
+        dev_buf<float> qfull{size_t(dr::max_rows) * NH * QS}, kvk{size_t(dr::max_rows) * HD},
+            kvv{size_t(dr::max_rows) * HD}, qn{HD}, kn{HD}, part{dr::part_bytes() / 4}, out{size_t(dr::out_width)},
+            scales{size_t(dr::out_width) / 16};
+        dev_buf<uint16_t> q16{size_t(dr::max_rows) * NH * HD};
+        dev_buf<int32_t> nb{1}, pos{size_t(4) * dr::max_rows}, stride{1};
+        dev_buf<int8_t> codes{size_t(dr::out_width)};
+        dev_buf<uint32_t> err{1}, body{size_t(2 + dr::sel_blocks + dr::sel_ratio - 1)};
+        explicit qcard(int32_t nc)
+            : kc(size_t(nc) * HD), vc(size_t(nc) * HD), ks(size_t(nc) * 64), vs(size_t(nc) * 64) {}
+        bool ready() const {
+            return kc.p && vc.p && ks.p && vs.p && qfull.p && kvk.p && kvv.p && qn.p && kn.p && part.p && out.p &&
+                   scales.p && q16.p && nb.p && pos.p && stride.p && codes.p && err.p && body.p;
+        }
+    };
+    cudaSetDevice(dev0);
+    qcard c0(cells);
+    cudaStreamCreateWithFlags(&c0.st, cudaStreamNonBlocking);
+    c0.dev = dev0;
+    cudaSetDevice(dev1);
+    qcard c1(cells);
+    cudaStreamCreateWithFlags(&c1.st, cudaStreamNonBlocking);
+    c1.dev = dev1;
+    qcard * cs[2] = {&c0, &c1};
+    bool ok = c0.ready() && c1.ready();
+    for (qcard * c : cs) {
+        ok = ok && cuda_ok(cudaSetDevice(c->dev), "set device") && c->kc.put(mk, c->st) && c->vc.put(mv, c->st) &&
+             c->ks.put(mks, c->st) && c->vs.put(mvs, c->st) && c->qn.put(q_norm, c->st) && c->kn.put(k_norm, c->st) &&
+             cuda_ok(cudaStreamSynchronize(c->st), "upload q8");
+    }
+    const std::vector<attn_case> cases = {
+        {"q8 dense n 1", 0, 1, 0, 1, true, false, false},
+        {"q8 dense n 64", 63, 1, 0, 1, true, false, false},
+        {"q8 dense n 201", 200, 1, 0, 1, true, false, false},
+        {"q8 dense d 3 j 2", 300, 1, 2, 3, true, true, false},
+        {"q8 dense n max", max_n - 1, 1, 0, 1, true, false, false},
+        {"q8 sparse N 7 j 1", 7, 1, 1, 4, true, false, true},
+        {"q8 sparse N 2055 j 2", 2055, 1, 2, 4, true, true, true},
+        {"q8 sparse N max j 3", max_n - 4, 1, 3, 4, true, false, true},
+        {"q8 catch-up B_c 5", 500, 5, 0, 5, false, false, false},
+    };
+    double q8_worst = 0.0;
+    for (const attn_case & k : cases) {
+        if (!ok) {
+            break;
+        }
+        const attn_in in = make_attn_in(k, r);
+        const size_t cell = size_t(k.n_before) + size_t(k.row0);
+        std::vector<float> out[2];
+        std::vector<int8_t> kn_got, vn_got;
+        std::vector<uint16_t> ks_got, vs_got, q16_got;
+        for (int32_t ci = 0; ok && ci < 2; ++ci) {
+            qcard & c = *cs[ci];
+            ok = cuda_ok(cudaSetDevice(c.dev), "set device") && c.nb.put(&k.n_before, 1, c.st) &&
+                 c.stride.put(&k.stride, 1, c.st) && c.pos.put(in.pos, c.st) && c.qfull.put(in.qfull, c.st) &&
+                 c.kvk.put(in.kv_k, c.st) && c.kvv.put(in.kv_v, c.st) &&
+                 cuda_ok(cudaMemsetAsync(c.out.p, 0xff, c.out.n * 4, c.st), "junk") &&
+                 cuda_ok(cudaMemsetAsync(c.err.p, 0, 4, c.st), "err") && (!k.sparse || c.body.put(in.body, c.st));
+            dr::prepare_args p = {};
+            p.qfull = k.step ? c.qfull.p : nullptr;
+            p.kv_k = c.kvk.p;
+            p.kv_v = c.kvv.p;
+            p.q_norm = c.qn.p;
+            p.k_norm = c.kn.p;
+            p.n_before = c.nb.p;
+            p.pos = c.pos.p;
+            p.stride = c.stride.p;
+            p.row0 = k.row0;
+            p.theta_scale = fn::qsa::attn::rope_theta_scale();
+            p.k_cache = reinterpret_cast<uint16_t *>(c.kc.p);
+            p.v_cache = reinterpret_cast<uint16_t *>(c.vc.p);
+            p.k_scale = c.ks.p + scale_col;
+            p.v_scale = c.vs.p + scale_col;
+            p.max_cells = cells;
+            p.q16 = c.q16.p;
+            p.err = c.err.p;
+            ok = ok && dr::datc_prepare(k.rows, p, c.st);
+            if (ok && k.step) {
+                dr::attend_args a = {};
+                a.q16 = c.q16.p;
+                a.qfull = c.qfull.p;
+                a.k_cache = reinterpret_cast<const uint16_t *>(c.kc.p);
+                a.v_cache = reinterpret_cast<const uint16_t *>(c.vc.p);
+                a.k_scale = c.ks.p + scale_col;
+                a.v_scale = c.vs.p + scale_col;
+                a.n_before = c.nb.p;
+                a.row0 = k.row0;
+                a.max_cells = cells;
+                a.part = c.part.p;
+                a.out = c.out.p;
+                a.codes = c.codes.p;
+                a.scales = c.scales.p;
+                a.err = c.err.p;
+                a.body = k.sparse ? c.body.p : nullptr;
+                ok = dr::datc_attend(a, c.st);
+            }
+            uint32_t ew = 1;
+            ok = ok && cuda_ok(cudaStreamSynchronize(c.st), "q8 sync") && c.err.get(&ew, 1, c.st) &&
+                 c.out.get(out[ci], size_t(dr::out_width), c.st);
+            t.check(ok && ew == 0, k.name + ": error word " + std::to_string(ew));
+            if (ok && ci == 0) {
+                ok = c.kc.get(kn_got, size_t(k.rows) * HD, c.st, cell * HD) &&
+                     c.vc.get(vn_got, size_t(k.rows) * HD, c.st, cell * HD) &&
+                     c.ks.get(ks_got, size_t(k.rows) * scale_stride, c.st, cell * scale_stride) &&
+                     c.vs.get(vs_got, size_t(k.rows) * scale_stride, c.st, cell * scale_stride) &&
+                     (!k.step || c.q16.get(q16_got, size_t(NH) * HD, c.st));
+            }
+        }
+        if (!ok) {
+            break;
+        }
+        for (int32_t rr = 0; rr < k.rows; ++rr) {
+            std::copy(kn_got.begin() + int64_t(rr) * HD, kn_got.begin() + int64_t(rr + 1) * HD,
+                      mk.begin() + int64_t(cell + rr) * HD);
+            std::copy(vn_got.begin() + int64_t(rr) * HD, vn_got.begin() + int64_t(rr + 1) * HD,
+                      mv.begin() + int64_t(cell + rr) * HD);
+            for (int32_t g = 0; g < 4; ++g) {
+                mks[(cell + rr) * scale_stride + scale_col + g] = ks_got[size_t(rr) * scale_stride + scale_col + g];
+                mvs[(cell + rr) * scale_stride + scale_col + g] = vs_got[size_t(rr) * scale_stride + scale_col + g];
+            }
+        }
+        if (!k.step) {
+            continue;
+        }
+        t.check(memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0, k.name + ": cards differ");
+        const int32_t n = static_cast<int32_t>(in.cells.size());
+        std::vector<double> q16d(HD), s(static_cast<size_t>(n)), ref(HD);
+        for (int32_t h = 0; h < NH; ++h) {
+            for (int32_t d = 0; d < HD; ++d) {
+                q16d[size_t(d)] = 16.0 * double(f16_tbl[q16_got[size_t(h) * HD + d]]);
+            }
+            double mx = -std::numeric_limits<double>::infinity();
+            for (int32_t ci = 0; ci < n; ++ci) {
+                const int64_t cid = in.cells[size_t(ci)];
+                double dot = 0.0;
+                for (int32_t g = 0; g < 4; ++g) {
+                    const double sc = double(f16_tbl[mks[size_t(cid) * scale_stride + scale_col + g]]);
+                    for (int32_t e = 0; e < 64; ++e) {
+                        dot += q16d[size_t(g * 64 + e)] * double(mk[size_t(cid) * HD + g * 64 + e]) * sc;
+                    }
+                }
+                s[size_t(ci)] = dot / 16.0;
+                mx = std::max(mx, s[size_t(ci)]);
+            }
+            std::fill(ref.begin(), ref.end(), 0.0);
+            double l = 0.0;
+            for (int32_t ci = 0; ci < n; ++ci) {
+                const int64_t cid = in.cells[size_t(ci)];
+                const double p = std::exp(s[size_t(ci)] - mx);
+                l += p;
+                for (int32_t g = 0; g < 4; ++g) {
+                    const double sc = double(f16_tbl[mvs[size_t(cid) * scale_stride + scale_col + g]]);
+                    for (int32_t e = 0; e < 64; ++e) {
+                        ref[size_t(g * 64 + e)] += p * double(mv[size_t(cid) * HD + g * 64 + e]) * sc;
+                    }
+                }
+            }
+            const float * gate = in.qfull.data() + size_t(h) * QS + HD;
+            for (int32_t d = 0; d < HD; ++d) {
+                ref[size_t(d)] = ref[size_t(d)] / l * (1.0 / (1.0 + std::exp(-double(gate[d]))));
+            }
+            const double err = norm_err(ref.data(), out[0].data() + size_t(h) * HD, HD);
+            q8_worst = std::max(q8_worst, err);
+            t.check(err <= attn_bound,
+                    k.name + ": head " + std::to_string(h) + " outside 2e-3 (" + std::to_string(err) + ")");
+        }
+    }
+    printf("  DA-TC Q8 (KVM1 Stage 2A) worst %.3g (bound 2e-3)\n", q8_worst);
+    for (qcard * c : cs) {
+        cudaSetDevice(c->dev);
+        cudaStreamDestroy(c->st);
+    }
+    return ok;
+}
+
 } // namespace
 
 int fnfl_draft_kernel_test(int dev0, int dev1, const char * mode) {
@@ -1076,18 +1293,20 @@ int fnfl_draft_kernel_test(int dev0, int dev1, const char * mode) {
         return 2;
     }
     printf("draft-kernel-test: devices %d and %d, mode %s\n", dev0, dev1, san ? "san" : "all");
-    for (int32_t which = 0; which < 5; ++which) {
+    for (int32_t which = 0; which < 8; ++which) {
         dr::resources rs = {};
         cudaSetDevice(dev0);
         if (dr::kernel_resources(which, rs)) {
             static const char * names[] = {"draft_in send", "draft_in recv", "DA-TC prepare", "DA-TC attend",
-                                           "DA-TC sparse attend (SP2)"};
+                                           "DA-TC sparse attend (SP2)", "DA-TC prepare Q8 (KVM1)",
+                                           "DA-TC attend Q8 (KVM1)", "DA-TC sparse attend Q8 (KVM1)"};
             printf("  %s: %d registers, %d local bytes, %d static shared bytes, %d CTAs an SM\n", names[which], rs.regs,
                    rs.local_bytes, rs.shared_bytes, rs.ctas_per_sm);
         }
     }
     tally t;
-    const bool ok = test_in(dev0, dev1, t) && test_attn(dev0, dev1, san, t) && test_eh(dev0, t);
+    const bool ok = test_in(dev0, dev1, t) && test_attn(dev0, dev1, san, t) && test_attn_q8(dev0, dev1, san, t) &&
+                    test_eh(dev0, t);
     printf("  draft-in worst %.3g (bound 1e-6); attention worst %.3g at %s (bound 2e-3; from the "
            "FP64 q %.3g); K worst %.3f F16 ulp; F32 q, k "
            "worst %.3g (1e-6); eh_proj worst %.3g (1e-5)\n",

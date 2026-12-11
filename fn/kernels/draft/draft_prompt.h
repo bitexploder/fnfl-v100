@@ -54,6 +54,9 @@ struct kvp_args {
     // plane pos0 + rope_off + t (text: the slot's offset); its cell stays pos0 + t
     int32_t         rope_off = 0;
     const int32_t * planes   = nullptr;
+    // KVM1 (Q8 draft KV): optional FP16 scale pointers (layer column in cell-major [cells][64]); null: F16 draft KV
+    uint16_t *      k_scale  = nullptr;
+    uint16_t *      v_scale  = nullptr;
 };
 
 bool dcp_prepare(const kvp_args & a, void * stream);

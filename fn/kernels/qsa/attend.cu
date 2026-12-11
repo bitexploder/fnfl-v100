@@ -708,8 +708,9 @@ template <bool H, bool Q8> __global__ void __launch_bounds__(threads, 2) attend_
 }
 
 // FMS2 (build item 3, W3): lanes 2 .. 4 of the joint verify round in one cooperative launch (attend.h attend_lanes)
-struct lanes_kargs {
-    kargs a[fn::xchg::max_lanes];
+// F16P2b: N lane slots (fn::xchg::lanes_cap)
+template <int N> struct lanes_kargs {
+    kargs a[N];
     int32_t lanes;
 };
 
@@ -719,11 +720,11 @@ __device__ __forceinline__ bool refused(const kargs & a, const plan & p) {
 
 // Every lane at the same rows (the host checks). Index spaces, lane after lane: prepare tasks 13 B a lane over the
 // grid's warps, units over the CTAs (a lane at a refused depth has none), finish tasks rows x 96 a lane over the warps.
-template <bool Q8>
-__global__ void __launch_bounds__(threads, 2) attend_lanes_kernel(const __grid_constant__ lanes_kargs p) {
+template <bool Q8, int N>
+__global__ void __launch_bounds__(threads, 2) attend_lanes_kernel(const __grid_constant__ lanes_kargs<N> p) {
     __shared__ smem_t sm;
-    __shared__ plan pl[fn::xchg::max_lanes];
-    __shared__ int32_t cu[fn::xchg::max_lanes + 1]; // units before lane k's
+    __shared__ plan pl[N];
+    __shared__ int32_t cu[N + 1]; // units before lane k's
     const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32, lane = static_cast<int32_t>(threadIdx.x) % 32;
     const int32_t gw = static_cast<int32_t>(blockIdx.x) + static_cast<int32_t>(gridDim.x) * warp;
     const int32_t L = p.lanes;
@@ -774,9 +775,15 @@ __global__ void __launch_bounds__(threads, 2) attend_lanes_kernel(const __grid_c
     }
 }
 
-const void * lanes_kernel_of(bool q8) {
-    return q8 ? reinterpret_cast<const void *>(attend_lanes_kernel<true>)
-              : reinterpret_cast<const void *>(attend_lanes_kernel<false>);
+// F16P2b: the instantiation at `lanes` lanes (its argument's lane slots, fn::xchg::lanes_cap)
+const void * lanes_kernel_of(bool q8, int32_t lanes) {
+    constexpr int32_t n4 = fn::xchg::narrow_lanes, n8 = fn::xchg::max_lanes;
+    if (fn::xchg::lanes_cap(lanes) == n4) {
+        return q8 ? reinterpret_cast<const void *>(attend_lanes_kernel<true, n4>)
+                  : reinterpret_cast<const void *>(attend_lanes_kernel<false, n4>);
+    }
+    return q8 ? reinterpret_cast<const void *>(attend_lanes_kernel<true, n8>)
+              : reinterpret_cast<const void *>(attend_lanes_kernel<false, n8>);
 }
 
 // the launch's instantiation: 0 resident BF16, 1 host-backed (ME3), 2 resident q8 (KV8)
@@ -905,15 +912,17 @@ kargs kargs_of(int32_t rows, const args & a) {
     return k;
 }
 
-int32_t lanes_ctas_per_sm(int32_t device, bool q8) {
-    static int32_t cache[2][16] = {}; // per kernel per device (R14)
+int32_t lanes_ctas_per_sm(int32_t device, bool q8, int32_t lanes) {
+    static int32_t cache[2][2][16] = {}; // per kernel per device (R14; F16P2b: and per lane slots)
     if (device < 0 || device >= 16) {
         return 0;
     }
-    int32_t & c = cache[q8 ? 1 : 0][device];
+    const bool wide = fn::xchg::lanes_cap(lanes) != fn::xchg::narrow_lanes;
+    int32_t & c = cache[q8 ? 1 : 0][wide ? 1 : 0][device];
     if (c == 0) {
         int n = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, lanes_kernel_of(q8), threads, 0) != cudaSuccess) {
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, lanes_kernel_of(q8, lanes), threads, 0) !=
+            cudaSuccess) {
             return 0;
         }
         c = n;
@@ -922,7 +931,7 @@ int32_t lanes_ctas_per_sm(int32_t device, bool q8) {
 }
 
 int32_t lanes_grid(int32_t rows, int32_t lanes, int32_t device, bool q8) {
-    const int32_t n = 2 * max_chunks * rows * lanes, cap = lanes_ctas_per_sm(device, q8) * n_sm;
+    const int32_t n = 2 * max_chunks * rows * lanes, cap = lanes_ctas_per_sm(device, q8, lanes) * n_sm;
     return n < cap ? n : cap;
 }
 
@@ -955,14 +964,17 @@ bool attend_lanes(int32_t lanes, int32_t rows, const args * a, void * stream) {
         return false;
     }
     const bool q8 = a[0].k_scale != nullptr;
-    lanes_kargs p = {};
-    p.lanes = lanes;
+    // F16P2b: F16P1's parameter bytes up to 4 lanes (fn::xchg::lanes_cap)
+    lanes_kargs<fn::xchg::narrow_lanes> p4 = {};
+    lanes_kargs<fn::xchg::max_lanes>    p8 = {};
+    const bool                          narrow = fn::xchg::lanes_cap(lanes) == fn::xchg::narrow_lanes;
+    p4.lanes = p8.lanes = lanes;
     for (int32_t u = 0; u < lanes; ++u) {
         if (!args_ok(rows, a[u]) || a[u].shift != nullptr || a[u].stamps != nullptr ||
             (a[u].k_scale != nullptr) != q8) {
             return false;
         }
-        p.a[u] = kargs_of(rows, a[u]);
+        (narrow ? p4.a[u] : p8.a[u]) = kargs_of(rows, a[u]);
     }
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) {
@@ -972,8 +984,8 @@ bool attend_lanes(int32_t lanes, int32_t rows, const args * a, void * stream) {
     if (g < 1 || n_task_row * rows * lanes > n_warp * g) {
         return false;
     }
-    void * params[] = {&p};
-    return cudaLaunchCooperativeKernel(lanes_kernel_of(q8), dim3(g), dim3(threads), params, 0,
+    void * params[] = {narrow ? static_cast<void *>(&p4) : static_cast<void *>(&p8)};
+    return cudaLaunchCooperativeKernel(lanes_kernel_of(q8, lanes), dim3(g), dim3(threads), params, 0,
                                        static_cast<cudaStream_t>(stream)) == cudaSuccess;
 }
 
@@ -993,13 +1005,14 @@ bool kernel_resources(resources & r, bool q8) {
 bool lanes_resources(resources & r, bool q8, int32_t rows, int32_t lanes, int32_t & grid_out) {
     cudaFuncAttributes fa = {};
     int device = -1;
-    if (cudaFuncGetAttributes(&fa, lanes_kernel_of(q8)) != cudaSuccess || cudaGetDevice(&device) != cudaSuccess) {
+    if (cudaFuncGetAttributes(&fa, lanes_kernel_of(q8, lanes)) != cudaSuccess ||
+        cudaGetDevice(&device) != cudaSuccess) {
         return false;
     }
     r.regs = fa.numRegs;
     r.local_bytes = static_cast<int32_t>(fa.localSizeBytes);
     r.shared_bytes = static_cast<int32_t>(fa.sharedSizeBytes);
-    r.ctas_per_sm = lanes_ctas_per_sm(device, q8);
+    r.ctas_per_sm = lanes_ctas_per_sm(device, q8, lanes);
     grid_out = lanes_grid(rows, lanes, device, q8);
     return true;
 }

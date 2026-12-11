@@ -749,7 +749,8 @@ bool key_write_cases(selector & sel, rng & r, worst & w) {
         s2{qs::summary_bytes(n_cells / R) / 4};
     dev_buf<float> ikn{IHD};
     dev_buf<int32_t> dep{1};
-    if (!ik.p || !s1.p || !s2.p || !ikn.p || !dep.p) {
+    dev_buf<uint16_t> ring{size_t(qs::key_ring_cells) * IHD};
+    if (!ik.p || !s1.p || !s2.p || !ikn.p || !dep.p || !ring.p) {
         return false;
     }
     std::vector<float> kn(IHD, 1.0f);
@@ -761,8 +762,13 @@ bool key_write_cases(selector & sel, rng & r, worst & w) {
         }
         const int32_t first = k.depth / R;                    // the block of the first new cell
         const int32_t count = (k.depth + k.rows) / R - first; // blocks completed in the step (0 or 1)
+        // seed the leading cells of block `first` into the 16-cell ring and poison the new cells' ring slots
+        std::vector<uint16_t> hring(size_t(qs::key_ring_cells) * IHD, 0x5555u);
+        for (int32_t c = first * R; c < k.depth; ++c) {
+            std::memcpy(&hring[size_t(c & qs::key_ring_mask) * IHD], &sel.hkeys[size_t(c) * IHD], size_t(IHD) * 2);
+        }
         qs::round_update_args u;
-        u.keys = sel.keys.p;
+        u.keys = ring.p;
         u.k_norm = ikn.p;
         u.summaries = s1.p;
         u.rope = qs::model_rope();
@@ -770,21 +776,26 @@ bool key_write_cases(selector & sel, rng & r, worst & w) {
         u.depth = dep.p;
         u.rows = k.rows;
         u.max_cells = n_cells;
-        // the cache holds junk in the new cells: the launch must take them from ik
-        ok = ok && ik.put(h, sel.st) && dep.put(std::vector<int32_t>{k.depth}, sel.st) &&
-             cuda_ok(cudaMemsetAsync(sel.keys.p + size_t(k.depth) * IHD, 0x55, size_t(k.rows) * IHD * 2, sel.st),
-                     "junk") &&
+        // the ring holds junk in the new cells: the launch must take them from ik
+        ok = ok && ring.put(hring, sel.st) && ik.put(h, sel.st) && dep.put(std::vector<int32_t>{k.depth}, sel.st) &&
              qs::summary_update(u, sel.st);
-        std::vector<uint16_t> got(size_t(k.rows) * IHD);
-        ok = ok && sel.keys.get(got.data(), got.size(), sel.st, size_t(k.depth) * IHD);
+        std::vector<uint16_t> got_ring(size_t(qs::key_ring_cells) * IHD);
+        ok = ok && ring.get(got_ring.data(), got_ring.size(), sel.st, 0);
         bool keys_ok = true;
-        for (size_t i = 0; i < got.size(); ++i) {
-            keys_ok = keys_ok && got[i] == bf16_rn(h[i]);
+        std::vector<uint16_t> new_bf(size_t(k.rows) * IHD);
+        for (int32_t r0 = 0; r0 < k.rows; ++r0) {
+            const int32_t slot = (k.depth + r0) & qs::key_ring_mask;
+            for (int32_t e = 0; e < IHD; ++e) {
+                const uint16_t want = bf16_rn(h[size_t(r0) * IHD + size_t(e)]);
+                new_bf[size_t(r0) * IHD + size_t(e)] = want;
+                keys_ok = keys_ok && got_ring[size_t(slot) * IHD + size_t(e)] == want;
+            }
         }
         const std::string name = "key write d" + std::to_string(k.depth) + " B" + std::to_string(k.rows);
         w.check(keys_ok, "the raw index keys are not bf16(ik)", name);
         if (count > 0) {
-            // QA1b's path from the cache, now that the keys are in it
+            // QA1b's path from the linear cache, with the new keys written into sel.keys
+            ok = ok && sel.keys.put(new_bf.data(), new_bf.size(), sel.st, size_t(k.depth) * IHD);
             const qs::update_args u2 = {sel.keys.p, ikn.p, s2.p, first, count, qs::model_rope()};
             std::vector<float> a, b;
             const size_t t0 = size_t(first) / qs::tile_blocks * qs::tile_blocks * IHD;

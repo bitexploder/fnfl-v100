@@ -78,7 +78,8 @@ bool reserve_class(model::model & m, const model::buffer_class & plan, int64_t &
     // ME1: on one device the prefill checkpoints are held in pinned host memory (completed copies, PF1's restore by
     // cudaMemcpyDefault); with the host-backed KV tier the target and draft KV too (mapped)
     const bool host = model::host_class(plan.name, m.single, m.kv_host);
-    const bool mapped = plan.name != "prefill checkpoints (PF1)" && plan.name != "vision staging (VIS1)";
+    const bool mapped = plan.name != "vision staging (VIS1)" &&
+                        plan.name != "vision host weights (VIS1B)";  // VIS1B: the kernel never reads it from the device
     for (int32_t c = 0; c < 2; ++c) {
         const int64_t bytes = plan.allocation(c);
         if (!(host ? rc->buf[c].allocate_host(m.device[c], (size_t)bytes, err, mapped)
@@ -155,8 +156,9 @@ bool reserve_vision(model::model &               m,
 
 bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t n_slots, int64_t & host_bytes,
                    std::string & err, int32_t pool_cells, const model::vision_params * vision) {
-    // TTTS1: a split stage (a window) serves up to 8 slots; one box up to 4
-    const int32_t max_slots = m.win.whole() ? 4 : 8;
+    // TTTS1/F16P2: a split stage (a window) serves up to 16 slots; one box up to 8 (runtime.h max_box_slots,
+    // max_split_slots)
+    const int32_t max_slots = m.win.whole() ? 8 : 16;
     if (n_slots < 1 || n_slots > max_slots) {
         err = "reserve: " + std::to_string(n_slots) + " slots (1 .. " + std::to_string(max_slots) + ")";
         return false;
@@ -165,18 +167,26 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
         err = "reserve: the 8-bit KV (KV8) is resident TP on two devices only";
         return false;
     }
+    if (sp_in.draft_kv_q8 && (m.single || m.kv_host || m.expert_cache)) {
+        err = "reserve: Q8 draft KV (KVM1) is resident TP on two devices only (not single-card, cached-tp, or kv-host)";
+        return false;
+    }
     model::state_params sp = sp_in;
     sp.n_slots = n_slots; // BG3: the checkpoint class holds a book a slot
     m.n_slots = n_slots;
     m.kv_q8 = sp.kv_q8;
+    m.draft_sparse = sp.draft_sparse;
+    m.draft_kv_q8 = sp.draft_kv_q8;
+    m.idx_f16 = sp.idx_f16;
     m.n_cells = sp.n_cells;
     if (!(sp.win.lo == m.win.lo && sp.win.hi == m.win.hi && sp.win.head == m.win.head)) {
         err = "reserve: the state's window is not the model's (TTTS1)";
         return false;
     }
     const std::vector<model::buffer_class> plans = model::state_classes(sp);
-    // MU1: resident TP shares the KV pool among 2..4 slots. MXMU1: one card with the expert cache and the host-backed
-    // tier serves two, each slot's classes its own (its history in host memory, its window on the device), no pool
+    // MU1: resident TP shares the KV pool among 2..8 slots (F16P2). MXMU1: one card with the expert cache and the
+    // host-backed tier serves two, each slot's classes its own (its history in host memory, its window on the device),
+    // no pool
     const bool pooled = n_slots > 1 && !m.single && !m.kv_host && !m.expert_cache;
     const bool one_card = n_slots > 1 && m.single && m.kv_host && m.expert_cache;
     if (n_slots > 1 && !pooled && !(one_card && n_slots == 2)) {
@@ -198,7 +208,7 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
         const int64_t avail = host_available_bytes();
         std::fprintf(stderr,
                      "FNFL: MXMU1 host ledger: %d slots x %.3f GiB pinned history (target and draft KV, index keys) + "
-                     "%.3f GiB the engine's (checkpoints) = %.3f GiB; MemAvailable %.3f GiB\n",
+                     "%.3f GiB the engine's = %.3f GiB; MemAvailable %.3f GiB\n",
                      n_slots, double(slot_host) / 1073741824.0, double(engine_host) / 1073741824.0,
                      double(need) / 1073741824.0, double(avail) / 1073741824.0);
         if (avail < 0 || need > avail) {
@@ -206,29 +216,6 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
                   " bytes (" + std::to_string(n_slots) + " x " + std::to_string(slot_host) + " + " +
                   std::to_string(engine_host) + "), the host has " + std::to_string(avail) +
                   " available (MemAvailable" + (avail < 0 ? ", unreadable" : "") + "): launch with -np 1 or less -c";
-            return false;
-        }
-    }
-    // BG3: the checkpoint books in pinned host memory: refused with the arithmetic when the host cannot hold them
-    // (the one-card form's ledger above counts them with the histories)
-    for (const model::buffer_class & plan : plans) {
-        if (plan.name != "prefill checkpoints (PF1)" || one_card) {
-            continue;
-        }
-        const int64_t need = plan.allocation(0) + plan.allocation(1);
-        const int64_t avail = host_available_bytes();
-        const int32_t per = model::prefill_checkpoints_per_slot(sp.n_cells);
-        std::fprintf(stderr,
-                     "FNFL: BG3 checkpoint books: pinned host memory, %d slots x %d checkpoints x %.1f / %.1f MiB "
-                     "(cards 0 / 1) = %.3f GiB; MemAvailable %.3f GiB\n",
-                     n_slots, per, plan.parts.empty() ? 0.0 : double(plan.parts[0].bytes[0]) / 1048576.0,
-                     plan.parts.empty() ? 0.0 : double(plan.parts[0].bytes[1]) / 1048576.0, double(need) / 1073741824.0,
-                     double(avail) / 1073741824.0);
-        if (avail < 0 || need > avail) {
-            err = "reserve: the checkpoint books need " + std::to_string(need) + " bytes of pinned host memory (" +
-                  std::to_string(n_slots) + " slots x " + std::to_string(per) + " checkpoints), the host has " +
-                  std::to_string(avail) + " available (MemAvailable" + (avail < 0 ? ", unreadable" : "") +
-                  "): launch with fewer slots or less -c";
             return false;
         }
     }
@@ -276,7 +263,9 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
             m.slot_state[size_t(s - 1)].push_back(std::move(rs));
         }
     }
-    for (const model::buffer_class & plan : pooled ? model::lane_classes() : std::vector<model::buffer_class>()) {
+    // KVM1: omit unused other-reader lane on split stages (!sp.win.whole())
+    const bool have_lane = pooled && sp.win.whole();
+    for (const model::buffer_class & plan : have_lane ? model::lane_classes() : std::vector<model::buffer_class>()) {
         std::unique_ptr<model::reserved_class> rc;
         if (!reserve_class(m, plan, host_bytes, rc, err)) {
             return false;
@@ -284,11 +273,11 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
         m.state.push_back(std::move(rc));
     }
     if (vision != nullptr) {
-        // VIS1 Stage B: on the split's front the work class views the other-reader arena (the split reads in lane 0
-        // only), one lane; elsewhere its own reservation, two lanes with the other-reader lane
-        const bool           borrow = pooled && !sp.win.whole() && !vision->planes_only;  // the back keeps its lane
+        // VIS1 Stage B / KVM1: on split stages there is no other-reader lane, so the front reserves "vision work
+        // (VIS1)" directly (~327 MiB/card) and both front/back run 1 read lane; whole box keeps 2 lanes when pooled
+        const bool           borrow = false;
         model::vision_params vp     = *vision;
-        vp.lanes                    = pooled && !borrow ? 2 : 1;
+        vp.lanes                    = have_lane ? 2 : 1;
         if (!reserve_vision(m, vp, borrow, host_bytes, err)) {
             return false;
         }
@@ -308,6 +297,9 @@ void release_state(model::model & m) {
     m.pool.reset();
     m.n_slots = 1;
     m.kv_q8 = false;
+    m.draft_sparse = true;
+    m.draft_kv_q8 = false;
+    m.idx_f16 = false;
 }
 
 bool load_for_run(const load_params & p, int32_t n_cells, model::model & m, run_load_report & rep, std::string & err) {
@@ -363,6 +355,9 @@ bool load_for_run(const load_params & p, int32_t n_cells, model::model & m, run_
     sp.kv_window = m.kv_host ? m.kv_window : 0;
     sp.single = m.single;
     sp.kv_q8 = p.kv_q8;
+    sp.draft_sparse = p.draft_sparse;
+    sp.draft_kv_q8 = p.draft_kv_q8;
+    sp.idx_f16 = p.idx_f16;
     sp.win             = m.win;  // TTTS1
     file_state_params(m, sp);
     model::vision_params vp;     // VIS1 Stage B
@@ -372,9 +367,23 @@ bool load_for_run(const load_params & p, int32_t n_cells, model::model & m, run_
         vp.weights[1]  = int64_t(vision::weight_bytes(vision::vision_split, vision::blocks, false, true));
         vp.scratch     = int64_t(vision::plan_scratch(vision::max_patches).total);
         vp.patch_stage = int64_t(vision::patch_stage_bytes(vision::max_patches));
+        vp.host_weights = p.mmproj_host;  // VIS1B (Route B): the shares move to pinned host, borrowed per image
     }
     vp.planes_only = vis && !m.win.ple();
     vp.token_row   = vis && m.win.whole();  // one box drafts over the rows it supplies
+    if (vp.host_weights) {
+        // the pinned projector is real host memory the box must have: the same MemAvailable sanity the host-backed
+        // tiers get, with a GiB of headroom (risk #6: the boot would otherwise fail inside cudaHostAlloc)
+        const int64_t need = vp.weights[0] + vp.weights[1];
+        const int64_t avail = host_available_bytes();
+        if (avail >= 0 && avail < need + (int64_t(1) << 30)) {
+            err = "vision host weights: " + std::to_string(double(need) / 1048576.0) +
+                  " MiB pinned needs MemAvailable above that plus 1 GiB, have " +
+                  std::to_string(double(avail) / 1048576.0) + " MiB";
+            return false;
+        }
+        rep.vision_host_bytes = need;
+    }
     if (!reserve_state(m, sp, p.n_slots, rep.host_state_bytes, err, p.pool_cells, vis ? &vp : nullptr)) {
         return false;
     }

@@ -173,6 +173,9 @@ bool load(const fnfl_target_args & a, int32_t n_cells, md::model & m, const char
     lp.kv_host = a.kv_host;       // ME1: the host-backed KV tier (one device)
     lp.kv_window = a.cache.kv_window; // ME3
     lp.kv_q8 = a.kv_q8;               // KV8
+    lp.draft_sparse = !a.draft_attention_given || a.draft_attention != "dense"; // KVM1
+    lp.draft_kv_q8 = a.draft_kv_q8;   // KVM1 Stage 2A
+    lp.idx_f16 = a.idx_f16;           // KVM1 Stage 2B
     lp.pool_cells = a.pool_cells;
     lp.n_slots      = a.n_slots;
     if (a.split_role != 0) {
@@ -215,6 +218,10 @@ bool load_dry(const fnfl_target_args & a, int32_t n_cells, md::model & m) {
     lp.expert_cache = a.cached();
     lp.kv_host = a.kv_host;
     lp.kv_window = a.cache.kv_window;
+    lp.kv_q8 = a.kv_q8;
+    lp.draft_sparse = !a.draft_attention_given || a.draft_attention != "dense";
+    lp.draft_kv_q8 = a.draft_kv_q8;
+    lp.idx_f16 = a.idx_f16;
     lp.n_slots      = a.n_slots;
     if (a.split_role != 0) {
         // TTTS1: the stage's window, as load's
@@ -500,7 +507,7 @@ bool fill_synthetic(md::model & m, rt::target & t, int32_t depth) {
         if (!cuda_ok(cudaSetDevice(m.device[c]), "device")) {
             return false;
         }
-        for (const char * cls : {"target KV (K0)", "target index keys and summaries", "target index keys (ME6)",
+        for (const char * cls : {"target KV (K0)", "target index keys and summaries", "index key rings",
                                  "GDN state", "convolution histories", "draft KV (F16)"}) {
             const md::reserved_class * rc = m.state_class(cls);
             for (int32_t p = 0; rc != nullptr && p < (int32_t)rc->plan.parts.size(); ++p) {
@@ -512,7 +519,7 @@ bool fill_synthetic(md::model & m, rt::target & t, int32_t depth) {
                 if (std::string(cls) == "target KV (K0)" && m.kv_q8) {
                     // KV8: the 8-bit format: codes in [-127, 127] (random bytes, -128 moved to -127) and every
                     // group's scale 1 / 127, so the values stay in [-1, 1]
-                    const bool scales = name == "K scales" || name == "V scales";
+                    const bool scales = name == "K scales" || name == "V scales" || name == "KV scales";
                     std::vector<uint8_t> b(static_cast<size_t>(n));
                     const uint16_t s127 = fn::quant::f16_bits_rn(1.0f / 127.0f);
                     for (size_t i = 0; i < b.size(); ++i) {
@@ -528,7 +535,7 @@ bool fill_synthetic(md::model & m, rt::target & t, int32_t depth) {
                 }
                 // the draft's F16 cells take the same bits: BF16 values in [-1, 1] read as F16 are finite
                 const bool bf16 = std::string(cls) == "target KV (K0)" || std::string(cls) == "draft KV (F16)" ||
-                                  name.find("keys") != std::string::npos;
+                                  name.find("key") != std::string::npos;
                 const float scale = std::string(cls) == "GDN state" ? 0.05f : 1.0f;
                 if (!fill(rc->part_ptr(p, c), size_t(n), bf16, scale)) {
                     return false;
@@ -548,6 +555,7 @@ bool fill_synthetic(md::model & m, rt::target & t, int32_t depth) {
             ua.first = 0;
             ua.count = fn::qsa::blocks_complete(depth + 4);
             ua.rope = fn::qsa::model_rope();
+            ua.key_ring = true;
             if (!fn::qsa::summary_update(ua, t.stream(c))) {
                 fprintf(stderr, "model-bench: summary_update\n");
                 return false;
@@ -1090,10 +1098,9 @@ std::string device_account(const md::model & m) {
         std::snprintf(b, sizeof(b), "; smaller state classes %.3f; context, workspaces and other buffers %.3f\n",
                       double(small) / gib, double(used - weights - state) / gib);
         out += b;
-        // ME11: the GDN state's banks and records, and the prefill checkpoints with their placement, in bytes (both
-        // logical cards that live on this device)
-        int64_t banks = 0, records = 0, ck = 0;
-        bool ck_host = false;
+        // ME11: the GDN state's banks and records in bytes (both logical cards that live on this device); F16P2b: the
+        // prefill checkpoints are the prefiller's, in pageable host memory
+        int64_t banks = 0, records = 0;
         for (const auto & rc : m.state) {
             for (int32_t k = 0; k < 2; ++k) {
                 if (m.device[k] != d) {
@@ -1104,17 +1111,13 @@ std::string device_account(const md::model & m) {
                         const bool rec = pt.name.size() > 8 && pt.name.compare(pt.name.size() - 8, 8, " records") == 0;
                         (rec ? records : banks) += pt.bytes[k];
                     }
-                } else if (rc->plan.name == "prefill checkpoints (PF1)") {
-                    ck += rc->plan.allocation(k);
-                    ck_host = rc->buf[k].host();
                 }
             }
         }
         std::snprintf(b, sizeof(b),
                       "device %d GDN state (ME11): banks %lld + records %lld = %lld bytes (2 banks + 2 x 5 records a "
-                      "layer and card); prefill checkpoints %lld bytes in %s memory\n",
-                      d, (long long)banks, (long long)records, (long long)(banks + records), (long long)ck,
-                      ck_host ? "pinned host" : "device");
+                      "layer and card); prefill checkpoints in pageable host memory (F16P2b)\n",
+                      d, (long long)banks, (long long)records, (long long)(banks + records));
         out += b;
     }
     cudaSetDevice(prev);

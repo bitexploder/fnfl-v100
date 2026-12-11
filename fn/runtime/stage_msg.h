@@ -105,7 +105,7 @@ struct ctrl {
     int64_t  base = 0;                           // a read's first crossing number
     // set_sampling: the request's options
     uint64_t seed = 0;
-    float    temp = 1.0f, top_p = 0.95f, min_p = 0.05f;
+    float    temp = 1.0f, top_p = 0.95f, min_p = 0.0f;
     int32_t  top_k = 20, max_tokens = -1, n_ctx = 0;
     // step_group
     int32_t  group = 0, n_members = 0;

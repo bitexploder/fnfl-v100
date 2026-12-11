@@ -42,8 +42,10 @@
 
 #include "fn/model/model.h"
 #include "fn/model/prompt.h"
+#include "fn/runtime/ck_pool.h"
 #include "fn/runtime/pace.h"
 #include "fn/runtime/prompt_plan.h"
+#include "fn/runtime/state_blob.h"
 #include "fn/runtime/target.h"
 
 #include <algorithm>
@@ -320,7 +322,7 @@ class prefiller {
     // ---- MU1: the multi-slot engine's resumable reads ----
     // the other-reader lane: its prompt path on the lane's arena ("other-reader arena (MU1)"), laid out for chunks of
     // at most fn::model::lane_rows rows, and its staging; t is any slot's target (the lane binds each chunk's slot)
-    bool init_lane(target & t, std::string & err);
+    bool init_lane(target & t, bool host_staging, std::string & err);
     // the largest chunk a lane runs (0: no such lane)
     int32_t lane_rows(int32_t lane) const;
     // the slot whose chunk is in progress in a lane, -1: none
@@ -353,6 +355,17 @@ class prefiller {
                 pp->test_force_route(f);
             }
         }
+    }
+
+    // PF1: both lanes' route counts (prompt_path::route_count) summed, for the read line's account
+    model::prompt_path::route_counts route_total() const {
+        model::prompt_path::route_counts t, zero;
+        for (const model::prompt_path * pp : { pp_.get(), pp2_.get() }) {
+            if (pp != nullptr) {
+                t.add_since(pp->route_count(), zero);
+            }
+        }
+        return t;
     }
 
     // the unit graphs' nodes held by both lanes' caches
@@ -439,6 +452,24 @@ class prefiller {
 
     // TEST ONLY (prefill-test): a checkpoint of the slot's state at N now (synchronous)
     bool checkpoint_now(target & t, std::string & err);
+
+    // F16P3 (s1): the slot's state as one blob for the RAM state cache (state_blob.h): an idle slot without images on
+    // resident TP. state_bytes: the blob's bytes now (-1 with err: refused); state_dump fills exactly that many
+    int64_t state_bytes(target & t, std::string & err);
+    bool    state_dump(target & t, uint8_t * dst, int64_t bytes, std::string & err);
+    // the blob's deepest restore point that tokens carry (its key checked before the slot is touched): the rows below
+    // it into the slot (reset first; the KV pool's pages must already cover them) and its checkpoint into the slot's
+    // book, so the next begin restores there. n: the point's position; touched: a failure came after the reset
+    bool    state_adopt(target &                     t,
+                        const uint8_t *              blob,
+                        int64_t                      bytes,
+                        const std::vector<int32_t> & tokens,
+                        int64_t &                    n,
+                        bool &                       touched,
+                        std::string &                err);
+    // F16P3: the RAM state cache the checkpoint pool sheds (its argument: the bytes wanted; it returns the bytes freed)
+    // before the host budget refuses a checkpoint
+    void    set_shed(std::function<int64_t(int64_t)> shed) { shed_ = std::move(shed); }
     // PL1's gather over rows [start, start + rows) of tok in the decode rounds' groups of four (staging's form)
     static bool gather_rows(const ple_params & p, const uint8_t * table, const std::vector<int32_t> & tok,
                             int64_t start, int32_t rows, float * e, std::string & err);
@@ -461,8 +492,19 @@ class prefiller {
     bool chunk_window(target & t, model::prompt_path & pp, model::prompt_chunk & c, std::string & err);
     // ME3: the loan's spans for a plan: its staging slots' rows (both cards) and the arena's layout (both cards)
     void loan_spans(const std::vector<pf_chunk> & plan, std::vector<model::byte_span> & out) const;
-    bool save(target & t, int32_t slot, std::string & err);
+    bool save(target & t, int32_t slot, int64_t pos, uint64_t key, std::string & err);
     bool load(target & t, int32_t slot, std::string & err);
+    // F16P2b: the slot's checkpoint bytes (each card's, packed) into b, its gdn_steps set; synchronous
+    bool capture(target & t, checkpoint_blob & b, std::string & err);
+    // room for need more checkpoint bytes: the RAM state cache shed first, then the oldest intermediate checkpoints
+    // (entry keep excepted); false when nothing more can go
+    bool make_room(int64_t need, int32_t keep);
+    // F16P3: the slot's classes and its restore points' checkpoint bytes as a blob plan reads them (refused off
+    // resident TP)
+    bool state_plan_of(target & t, const state_blob_head & head, state_plan_in & in, std::string & err);
+    // F16P3: the blob's header for the slot now: point 0 its state at n, point 1 its newest checkpoint below n when
+    // the pool holds it (returned; null when none). err set: the slot does not travel
+    const checkpoint_blob * state_points(target & t, state_blob_head & head, std::string & err);
     bool upload(int32_t s, int32_t rows, std::string & err);
     void start_gather(const ple_params & p, int32_t s, const pf_chunk & c, const std::vector<int32_t> * tok = nullptr);
     void join();
@@ -503,10 +545,19 @@ class prefiller {
 
     model::model * m_ = nullptr;
     checkpoint_book book_;
-    // BG3: [entry][card] in the reserved class (pinned host memory), an entry a book index
-    std::vector<std::array<uint8_t *, 2>> ck_;
-    int64_t ck_bytes_ = 0;                     // one checkpoint on one card (model::checkpoint_bytes)
-    std::vector<int32_t> ck_gdn_steps_;        // ME11: each checkpoint's live GDN records (the selector's k)
+    // F16P2b: the entries' checkpoints in pageable host memory (ck_pool.h), through one pinned staging buffer a card
+    // of one checkpoint's full layout (the copies' bounce)
+    checkpoint_pool pool_;
+    uint8_t *       ck_stage_[2] = {nullptr, nullptr};
+    int64_t         ck_bytes_    = 0;  // one checkpoint on one card, its full layout (model::checkpoint_bytes)
+    uint64_t        win_sig_     = 0;  // the window's signature (checkpoint_blob::win_sig)
+    int32_t         ck_skipped_  = 0;  // checkpoints the budget refused (their entries stay empty)
+    std::function<int64_t(int64_t)> shed_;  // F16P3: the RAM state cache's shed (set_shed)
+    // the pool's entries whose book entry is empty dropped (the book drops entries in many places)
+    void sync_pool();
+    // the entry's checkpoint recorded in the book when the pool holds it (else the entry dropped: the budget refused
+    // it)
+    void record_saved(int32_t slot, int64_t pos, uint64_t key, int32_t owner);
     float * dev_[2][2] = {};                   // [slot][card] device staging
     float * host_[2] = {nullptr, nullptr};     // pinned [slot][3072][2560]
     void * copy_[2] = {nullptr, nullptr};      // a copy stream a card
@@ -530,6 +581,7 @@ class prefiller {
     int64_t want_job_ = -1;   // FMU1: the job to follow the current turn (prefetch's next; -1: no call yet)
     float * lane_dev_[2] = {nullptr, nullptr};
     float * lane_host_ = nullptr;
+    float * lane_host(std::string & err);  // F16P2b: lane_host_, allocated on first use
     int64_t held_job_ = -1;                    // MXMU1: the job whose chunk holds the prompt loan (loan_job)
     std::thread gather_;                       // the staging thread (CPU only: no CUDA call)
     std::vector<int32_t> helper_cpus_;         // ME3: its mask (the expert service's; empty: inherited)

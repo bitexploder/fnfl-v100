@@ -215,7 +215,7 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
     }
     if (m.single || n_slots < 2 || full.size() != half.size() || page_cells < 1 || n_cells < page_cells ||
         n_cells % page_cells != 0 || pool_cells < n_cells || pool_cells % page_cells != 0) {
-        return fail(err, "KV pool: two devices, 2 .. 4 slots and a capacity that is a multiple of " +
+        return fail(err, "KV pool: two devices, 2 .. 16 slots and a capacity that is a multiple of " +
                              std::to_string(page_cells) + " cells (" + std::to_string(n_cells) + " a slot, " +
                              std::to_string(pool_cells) + " in the pool, at least a slot's)");
     }

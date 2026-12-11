@@ -44,7 +44,7 @@ bool fnfl_split_attach(const fnfl_target_args & a, rt::engine & e, int32_t cells
     const rt::engine_config & c = e.config();
     const std::string         settings =
         st::hello_settings(a.split_k, e.n_slots(), cells, a.pool_cells, a.kv_q8, c.spec_d, c.draft.attention, c.eog,
-                           c.image_planes || !c.mmproj.empty() || bool(c.test_image_rows));
+                           c.image_planes || !c.mmproj.empty() || bool(c.test_image_rows), a.draft_kv_q8, a.idx_f16);
     printf("split: the shared settings: %s\n", settings.c_str());
     lk::set_text(lo.me.model, sizeof lo.me.model, st::hello_files(e.test_model()) + "/" + st::hello_hash(settings));
     lo.me.split = a.split_k;

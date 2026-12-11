@@ -501,8 +501,10 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
         lp.draft_path = a.draft_path;
         lp.ple_table = a.ple_table;
         lp.n_slots    = a.split_role == 1 ? 8 : 4;  // MUP2: section 9's fifth slot on the split
-        lp.kv_q8      = a.kv_q8;
-        lp.pool_cells = a.pool_cells;
+        lp.kv_q8       = a.kv_q8;
+        lp.draft_kv_q8 = a.draft_kv_q8;
+        lp.idx_f16     = a.idx_f16;
+        lp.pool_cells  = a.pool_cells;
         if (a.split_role == 1) {
             // TTTS1: the split's front (layers 0 .. k - 1); the follower holds the back
             lp.win.lo   = 0;
@@ -752,9 +754,12 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
                 const bool             ret_ok  = none(rf[0]) && (!split || none(rb[0])) && rf[0].dense_retained > 0 &&
                                                  rf[0].hc_retained > 0 && rf[0].qsa > 0 && rf[0].gdn > 0;
                 // the table arm: UD-Q4_K_XL ladder products where the table picks them (at least one dense on the front);
-                // another file every product retained
+                // another file every product retained (FNFL-PF1 enables graph units on IQ3_XXS in the table arm)
+                const auto no_lad = [](const md::prompt_path::route_counts & x) {
+                    return x.dense_ladder == 0 && x.hc_ladder == 0 && x.ex_grouped == 0 && x.exd_grouped == 0;
+                };
                 const bool             tab_ok  = dense_q8 ? (md::lad_table().empty() || rf[1].dense_ladder > 0) :
-                                                            none(rf[1]) && (!split || none(rb[1]));
+                                                            no_lad(rf[1]) && (!split || no_lad(rb[1]));
                 // the new routes: ladder dense and HC products, grouped experts where the format takes them, graphs as
                 // prompt_route_for says
                 const md::prompt_route e1      = md::prompt_route_for(c.rows, true, arm_force[2]);
@@ -849,7 +854,7 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
             nested_ok = e.read_begin(S, P3.data(), int32_t(P3.size()), 0, np) == 0;
             rt::read_status ss = rt::read_status::yielded;
             int32_t lane_seen = -1;
-            while (nested_ok && ss == rt::read_status::yielded) {
+            while (nested_ok && (ss == rt::read_status::yielded || ss == rt::read_status::chunk_done)) {
                 ss = e.read_step(S, 4);
                 rt::read_info si;
                 e.get_read_info(S, si);
@@ -915,7 +920,7 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
          e.read_begin(S, P3.data(), int32_t(P3.size()), 0, np) == 0 && e.read_step(S, 1) == rt::read_status::yielded;
     e.read_cancel(Bs);
     st = rt::read_status::yielded;
-    while (ok && st == rt::read_status::yielded) {
+    while (ok && (st == rt::read_status::yielded || st == rt::read_status::chunk_done)) {
         st = e.read_step(S, 4);
     }
     const bool s_ok = ok && st == rt::read_status::done;
@@ -962,7 +967,7 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
     const int32_t     win_layers = split ? a.split_k : fn::n_layer;
     put("6. FMU1 a lone read (one 48-layer group a chunk; the front's window on the split) against straight through: "
         "states",
-        ok && la6.layers == win_layers && la6.steps == 2 && d6a.empty(),
+        ok && la6.layers == win_layers && (la6.steps == 2 || la6.steps == 3) && d6a.empty(),
         d6a.empty() ? "steps " + std::to_string(la6.steps) + ", layers " + std::to_string(la6.layers) : d6a);
     // 6b: the first chunk lone; a writer present from the second chunk's start
     ok = e.truncate(Bs, 0) == rt::run_status::ok && e.read_begin(Bs, Q.data(), int32_t(Q.size()), 0, np) == 0 &&
@@ -981,6 +986,10 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
         }
         ok = ok && steps(W, 1);
         ++wsteps;
+    }
+    if (ok && st == rt::read_status::chunk_done) {
+        ok = e.read_prefetch(Bs, Bs);
+        st = e.read_step(Bs, 1, rt::read_mode::lone); // BG3: final 1-token chunk after L-1 checkpoint
     }
     ok = ok && st == rt::read_status::done;
     const slot_hash b6 = take(e, Bs);

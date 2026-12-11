@@ -263,8 +263,8 @@ int fnfl_gdnj_test(int dev) {
                 }
             }
         }
-        // rejects (the lanes at R = 5): lanes 1 and 5, a lane at fewer rows, a null pointer, a null stream, every lane
-        // at one row (FMS13); nothing enqueued
+        // rejects (the lanes at R = 5): lanes 1 and U_MAX + 1 (F16P2: 9), a lane at fewer rows, a null pointer, a null
+        // stream, every lane at one row (FMS13); nothing enqueued
         std::vector<uint8_t> before[U_MAX];
         ok = ok && fresh(ln, U_MAX);
         for (int32_t k = 0; k < U_MAX && ok; ++k) {
@@ -283,8 +283,8 @@ int fnfl_gdnj_test(int dev) {
             x.rows         = 1;
             x.gated_q.rows = 1;
         }
-        const bool launched = gd::core_lanes(1, a, st) || gd::core_lanes(5, a, st) || gd::core_lanes(2, b, st) ||
-                              gd::core_lanes(3, c, st) || gd::core_lanes(2, a, nullptr) ||
+        const bool launched = gd::core_lanes(1, a, st) || gd::core_lanes(U_MAX + 1, a, st) ||
+                              gd::core_lanes(2, b, st) || gd::core_lanes(3, c, st) || gd::core_lanes(2, a, nullptr) ||
                               gd::core_lanes(2, nullptr, st) || gd::core_lanes(2, o, st);
         int32_t same = 0;
         for (int32_t k = 0; k < U_MAX && ok; ++k) {

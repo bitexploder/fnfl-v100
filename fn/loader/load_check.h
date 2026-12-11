@@ -44,7 +44,10 @@ struct fnfl_split_plan_args {
     // floor_mib free a card, after reserve_front_gib a front card (VIS1's encoder on the front box) and reserve_back_gib a back
     // card
     double      floor_mib = 384, reserve_front_gib = 0, reserve_back_gib = 0;
-    bool        images = false;  // VIS1 Stage B (--images): the front reads images (--mmproj)
+    bool        images       = false;  // VIS1 Stage B (--images): the front reads images (--mmproj)
+    bool        draft_sparse = true;   // KVM1: sparse draft index
+    bool        draft_kv_q8  = true;   // KVM1 Stage 2A (auto with q8 target -> true)
+    bool        idx_f16      = false;  // KVM1 Stage 2B (--index-format f16)
 };
 
 int fnfl_split_plan(const fnfl_split_plan_args & a);

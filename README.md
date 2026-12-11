@@ -12,14 +12,13 @@ Oh, and, FNFL stands for "Flash Next For Life".
 
 # Current Features
 
-- MoE Caching with strong performance matching Strata-V100
-  - Supports 16GB or 32GB cards
-- Multiple concurrent users: up to four on one machine, eight on two
-- Two machines with two V100s each, serving the 4-bit Q4 quant (new in 0.4)
-- Image input, JPEG and PNG (new in 0.4)
-- Long prompts read while other users keep generating (new in 0.4)
-- A per-request thinking budget that ends the thinking and goes on to the answer (new in 0.5)
-- Fast decode and prompt reading at full context depth
+- MoE Caching with strong performance matching Strata-V100 (supports 16 GB or 32 GB V100s)
+- **544K pooled context on two 32 GB V100s** (up from 400K) and **2.16M on four cards across two machines** (up from 1.34M)
+- **Host-streamed vision (`0 MiB` idle GPU VRAM):** JPEG and PNG input (up to 16 images per request) without sacrificing context pool room
+- Multiple concurrent users: up to 8 slots on one machine, up to 16 across two machines
+- Faster Volta prefill (8-warp tensor-core tiles + span CUDA graphs) with concurrent read/write serving
+- Default-on gated n-gram draft chaining, Prometheus draft telemetry, optional host-RAM state caching, and per-request thinking budgets
+- Native support for `SC117` abliterated `IQ3_XXS` alongside ISTA-DASLab `IQ3_XXS` and Unsloth `UD-Q4_K_XL`
 
 ## Why should you care?
 
@@ -34,12 +33,30 @@ These are PCIe cards:
 - Stable enough to run DeepSWE 1.1 all night without leaking or crashing
 - This quant solves DeepSWE at the same rate as the full quant in my single full bench
 - MoE cache on ONE card solved the same DeepSWE task: 79 t/s on a 32GB card, 48 t/s on a 16GB card
-- Up to eight users on two machines with four V100s: 560 t/s together on vLLM's own serving bench (new in 0.4)
+- Up to eight users on two machines with four V100s: 560 t/s together on vLLM's own serving bench, now with a 2.16M shared context pool
 - What each release added is under [Changes](#changes), and [0.3 against 0.4](#03-against-04) puts the two side by side
 
 I care about agentic coding, so that is what I had time to bench so far. It's still fast on other stuff. It may not be as smart, but this quant has proven strong. 
 
 ## Changes
+
+**0.6**
+
+The headline in 0.6 is **more context room on every setup**—especially on two 32 GB cards, where you no longer have to trade away context just to keep vision loaded:
+
+| Setup | Context pool before (0.5) | Context pool in 0.6 | What changed |
+| :--- | ---: | ---: | :--- |
+| **2× V100-32GB (`IQ3_XXS`, 4 slots)** | 400K (`409,600`) | **544K (`557,056`)** | **+144K tokens (+36%)**, `581 MiB/card` free (`512K` on SC117 abliterated) |
+| **2× V100-32GB + Vision enabled** | Lost ~65K–98K tokens to resident projector | **Full 544K / 512K pool kept** | `--fnfl-mmproj-host --fnfl-mmproj-host-stream` holds **0 MiB** idle GPU VRAM (vs. ~670–690 MiB/card resident) |
+| **4× V100-32GB split (`UD-Q4_K_XL`, 8 slots)** | 1.34M max (`800K` original default) | **2.16M (`2,162,688`)** | **+820K tokens (+61%)** text-only; **1.90M** (`1,900,544`) with vision |
+
+- **KV and index memory diet:** Compressing draft KV to Q8 (`--fnfl-draft-kv-format auto`), storing attention-selector summaries in FP16 (`--fnfl-index-format f16`), replacing full index key buffers with a 16-cell ring, and removing fixed Virtual Memory Management (VMM) page tails cut 2-card KV cost from **158 MiB** down to **116 MiB per 16K-token page per card** (-26.6%, freeing 2.05 GiB across two cards at 400K). On 4-card split, trimming non-KV buffers frees another **4.65 GiB** across four cards.
+- **Host-streamed vision (contributed by [@keberhart](https://github.com/keberhart)):** `--fnfl-mmproj-host --fnfl-mmproj-host-stream` pins the ~865 MiB projector in host RAM and borrows ~290–310 MiB/card only while encoding an image, returning `+0.0 MiB` afterward. Includes vision arena leak fixes so failed borrows leave nothing allocated.
+- **Faster Volta prefill & higher concurrency:** Added 8-warp SM70 tensor-core prefill tiles (adapted from [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM)'s Volta CUTLASS layout), 4-layer span CUDA graphs, FP16 tensor-core joint decode, load-time FP16 routers, pageable prompt checkpoints, and joint batching up to **8 slots** on one box (**16** on two machines).
+- **Speculative draft upgrades & RAM state cache (contributed by [@keberhart](https://github.com/keberhart)):** Added Prometheus `/metrics` draft acceptance counters, a default-on gated host n-gram draft chain (`--fnfl-draft-chain-mode off` disables), opt-in adaptive draft depth (`--fnfl-draft-depth-max 1`), canonical flag aliases, and an opt-in host-RAM state cache (`--fnfl-state-cache`) that saves and reloads evicted slot states across divergences.
+- **Image-path fixes (contributed by [@odyssey1794](https://github.com/odyssey1794), #4):** Raised the per-request image limit from 8 to **16 images** and fixed image-row alignment after answer splicing.
+- **Native SC117 abliterated `IQ3_XXS` support:** Accepts `(IQ4_NL, Q8_0)` and `(Q2_0, Q8_0)` expert down pairs so [SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) loads directly without repacking (pair with Unsloth's shared `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`).
+- **Build guards & defaults:** Built-in Thinking Mode defaults (`temp 1.0`, `top_p 0.95`, `top_k 20`, `min_p 0.0`, `--reasoning-budget 32768`, Q8 target and draft KV). Added configure-time CUDA header checks and non-fatal UI asset validation when embedded UI is disabled (contributed by [@keberhart](https://github.com/keberhart), #6 & #7).
 
 **0.5**
 - A per-request thinking budget: `reasoning_budget_tokens` (also `thinking_budget_tokens`, OpenRouter's `reasoning.max_tokens`, and `thinking.budget_tokens` on the Anthropic route) caps the model's reasoning. At the budget the engine feeds a short closing sentence and then closes the reasoning the way the model writes its own close, so the reply goes on to the answer instead of thinking on inside it. `--reasoning-budget-message` and a request's `reasoning_budget_message` change the sentence. See [Reasoning budget](docs/fnfl/server.md#reasoning-budget).
@@ -179,8 +196,8 @@ This repository began as a fork of llama.cpp. Upstream llama.cpp's own README is
   - The server checks the file's architecture (`qwen4exp`) and shapes at load and refuses any other model.
 - **On two machines:** Unsloth's `UD-Q4_K_XL` quantization of the same model, four GGUF shards, 111 GB in all. Unsloth's vision projector, `mmproj-BF16.gguf` (0.9 GB) from the same repository, adds image input on either setup.
 - **Draft model:** Unsloth's shared MTP head, `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` (2.79 GB). The draft is required, since speculative decoding is the only decode path.
-- **Context:** up to 262,144 tokens a conversation. With more than one user, `-c` is a pool the users share (409,600 tokens fits four users), and each conversation can still grow to 262,144.
-- **Several users:** up to four conversations decode together in one step on both cards, which is where the extra throughput comes from. On two machines up to eight run as two groups, so each machine works on one group while the other works on the other. A lone user gets the exact single-user path. Users decoding together share a step that does some products in 16-bit on the tensor cores, so their tokens can drift from what each would get alone after the first hundred or so; measured as KL against a lone user, that difference is a little larger than the 8-bit KV cache's.
+- **Context:** up to 262,144 tokens a conversation. With more than one user, `-c` is a pool the users share (**557,056 tokens** fits four users on two 32 GB cards, or **524,288** on SC117 abliterated), and each conversation can still grow to 262,144.
+- **Several users:** up to eight conversations on one machine (`-np 1` to `-np 8`) and up to sixteen across two machines decode together in joint steps. A lone user gets the exact single-user path. Users decoding together share a step that does some products in 16-bit on the tensor cores, so their tokens can drift from what each would get alone after the first hundred or so; measured as KL against a lone user, that difference is a little larger than the 8-bit KV cache's.
 - **KV cache:** 8-bit (int8 with a scale every 64 values) by default: about 2.5 GiB a card at the full 262,144 tokens instead of 3.9. It passed the same KL bounds the rest of the engine is held to against llama.cpp. `--fnfl-kv-format bf16` selects the 16-bit cache.
 - **Sampling:** temperature, top-k (1 to 256), top-p and min-p, with the model's recommended defaults (T 1.0, top-k 20, top-p 0.95, min-p 0.05). Speculative decoding samples exactly from the model's own distribution.
 
@@ -188,7 +205,7 @@ This repository began as a fork of llama.cpp. Upstream llama.cpp's own README is
 
 - **Two Tesla V100 32 GB cards** (Volta, `sm_70`) that can reach each other peer to peer. Check with `nvidia-smi topo -p2p r`.
   - It has been built and run on two PG500-216 32 GB cards on PCIe 3.0 x8 each, with no NVLink.
-  - 16 GB cards do not fit the two-card engine, since each card holds 23.2 GiB of weights. With four users and `-c 409600`, each 32 GB card has about 0.57 GiB to spare after load, and about 0.2 GiB once the multi-user graphs are captured.
+  - 16 GB cards do not fit the two-card engine, since each card holds 23.2 GiB of weights. With four users, `--fnfl-index-format f16`, and `-c 557056` (544K), each 32 GB card keeps **581 MiB (0.57 GiB)** free after CUDA graphs—and with `--fnfl-mmproj-host --fnfl-mmproj-host-stream`, vision adds **0 MiB** idle.
   - The experimental expert cache also runs on one card, or on two 16 GB cards (see [Which setup for your cards](#which-setup-for-your-cards)).
 - **On AMD platforms, boot with `iommu=pt`.** On the test machine, peer access between the cards worked only after that boot setting.
 - **NVIDIA driver 580.** That series is the last to support Volta.
@@ -242,14 +259,14 @@ build-fnfl/bin/llama-server --host 127.0.0.1 --port 8190 -np 1 --jinja \
 - The last line gives the model's full context and the settings the project serves with: two draft proposals a step ([Draft depth](#draft-depth)) and sparse draft attention.
 - Startup prints the memory left on each card and the engine's settings. The server is ready when it logs `listening on`.
 
-For up to four users at once, change `-np 1` to `-np 4` and `-c 262144` to `-c 409600`:
+For up to four users at once with the 544K pool (`-c 557056`, or `-c 524288` for SC117 abliterated), pass `--fnfl-index-format f16` (and add `--mmproj ... --fnfl-mmproj-host --fnfl-mmproj-host-stream` for zero-idle-VRAM vision):
 
 ```sh
 build-fnfl/bin/llama-server --host 127.0.0.1 --port 8190 -np 4 --jinja \
 -m models/flash-next/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
 -md models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
 --fnfl-draft-subset models/draft-vocab-qwen3.8-flash-next.txt \
--c 409600 --fnfl-spec-d 2 --fnfl-draft-attention sparse
+-c 557056 --fnfl-spec-d 2 --fnfl-draft-attention sparse --fnfl-index-format f16
 ```
 
 - With more than one user, `-c` must be a multiple of 16,384 (the KV pool's page).
@@ -292,9 +309,9 @@ fn/tools/fnfl-serve.sh start --split
 ```
 
 - The first machine runs the server and layers 0 to 25; the second runs the rest, the output head and the draft.
-- Defaults: 8 slots, 2 proposals a step with sparse draft attention, a shared 8-bit KV pool of 1,343,488 cells with up to 262,144 tokens a conversation, and a writers' pause of 100 ms: while another user's prompt is read, each machine aims to keep every generating user's next step within 100 ms of the last (a best-effort target).
+- Defaults: 8 slots (up to 16 supported), 2 proposals a step with sparse draft attention, a shared 8-bit KV + FP16-index pool up to **2,162,688 cells (2.16M)** text-only (**1,900,544** with Front vision) with up to 262,144 tokens a conversation, and a writers' pause of 100 ms.
 - The link uses RoCE when the checks pass on both machines, and otherwise TCP, saying which check failed.
-- Image input: start with `MMPROJ=/path/to/mmproj-BF16.gguf` (the model's vision projector) and send images as base64 data URLs in `image_url` parts, JPEG or PNG, up to 8 a request.
+- Image input: start with `MMPROJ=/path/to/mmproj-BF16.gguf` (the model's vision projector) and send images as base64 data URLs in `image_url` parts, JPEG or PNG, up to **16** a request.
 
 Get the files into the same place on both machines:
 
@@ -315,7 +332,7 @@ Measured speeds are under [Benchmaxx Metrics](#benchmaxx-metrics). [`docs/fnfl/s
 ## What it does not do
 
 - Any other model, quantization or draft head, or any GPU other than V100s in the setups described here.
-- More than four requests at a time on one machine (`-np` is 1 to 4), or more than eight on two. Further requests wait for a free slot.
+- More than eight requests at a time on one machine (`-np` is 1 to 8), or more than sixteen on two. Further requests wait for a free slot.
 - Embeddings, reranking or LoRA adapters. The server refuses to start with them.
 - Audio or video input, images from remote URLs, or image formats other than JPEG and PNG. Such requests are refused.
 - Per request:
@@ -354,4 +371,4 @@ What we measured on the test machine (Ryzen 5 5600, 6 cores; PCIe 3.0 x8 per car
 
 ## Credits and license
 
-The server, tokenizer, chat templating and some CPU code come from [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) (MIT; see [`LICENSE`](LICENSE)). The model is [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team. The IQ3_XXS quantization is by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF). The UD-Q4_K_XL quantization, the vision projector and the MTP head file are from [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF). The model files carry their own licenses.
+The server, tokenizer, chat templating and some CPU code come from [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) (MIT; see [`LICENSE`](LICENSE)). The model is [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team. The IQ3_XXS quantization is by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF). The UD-Q4_K_XL quantization, the vision projector and the MTP head file are from [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF). Community contributions in 0.6: [@keberhart](https://github.com/keberhart) (host-streamed vision projector, vision arena leak fixes, host-RAM state cache, draft telemetry, gated n-gram draft chain, adaptive draft depth, and CMake build guards #6/#7), [@odyssey1794](https://github.com/odyssey1794) (16-image cap and answer-splice image-row fix #4), [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM) (Volta SM70 8-warp prefill tile configuration), and [SC117](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) (abliterated `IQ3_XXS` checkpoint compatibility). The model files carry their own licenses.

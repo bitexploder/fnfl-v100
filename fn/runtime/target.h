@@ -427,6 +427,8 @@ class target {
     bool set_expert_map(int32_t map, std::string & err);
     int32_t expert_map() const { return p_[0].c.ex_map; }
     int64_t index_n() const { return index_n_; }
+    // F16P3 (s1): an adopted state blob's draft index rows, valid to n after the reset that preceded the upload
+    void    adopt_index_n(int64_t n) { index_n_ = std::max<int64_t>(0, n); }
     // model-bench's draft timing: draft_n() and batch_start() at depth (a synthetic draft history; set_depth first;
     // SP2: in the sparse form the draft index's cells too, holding what the memory holds, as the K and V do)
     bool draft_set_depth(int64_t depth, std::string & err);

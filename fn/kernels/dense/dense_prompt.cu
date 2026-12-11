@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <cstdint>
@@ -358,18 +359,48 @@ __global__ void __launch_bounds__(pd_threads) pd_convert_kernel(const pd_kargs k
     }
 }
 
-// PB3: a CTA 128 x 128 of four warps, each 64 x 64 (0.125 shared operand bytes a MAC against the 64 x 32 warp
-// tile's 0.1875; the K order and so every output unchanged)
-constexpr int32_t pt_bn      = 128;
-using pt_shape = fn::tc::shape<pt_bn, 4, 4>;
+// PF1: the large products on 8-warp tiles (adapted from 1Cat-vLLM's SM70 CUTLASS GEMM configuration,
+// qwen38_prefill_cutlass.cu d04898a: 128 x 256 x 32, a warp 64 x 64, two stages), in a grouped CTA order
+// (fn::tc::grouped_tile: pt_group row tiles a group, so a wave shares their activations and a band of the weights in
+// L2). PB3's 4-warp 128 x 128 tile ran two CTAs an SM (8 warps) and streamed all of the weights once a row tile.
+//   pt_kernel:     128 x 256 of eight 64 x 64 warps: 128 F32 accumulators a thread, one CTA an SM (counted: ptxas)
+//   pt_mid_kernel: 128 x 128 of eight 64 x 32 warps: 64 accumulators, two CTAs an SM; for the narrow products and
+//                  reads too short to fill the card with 128 x 256 tiles
+// Every output sums the m8n8k4 products of its k4 steps in K order into one F32 accumulator whatever the tile, so
+// the outputs are bitwise PB3's tile's (and pt_small_kernel's).
+constexpr int32_t pt_group = 8;
+using pt_shape             = fn::tc::gshape<128, 256, 4, 4>;
+constexpr int32_t pt_bn      = 256;
 constexpr int32_t pt_threads = pt_shape::threads;
 constexpr int32_t pt_smem    = pt_shape::smem;
+static_assert(pt_smem <= 48 * 1024, "two stages in the default shared memory");
+using pt_mid_shape               = fn::tc::gshape<128, 128, 4, 2>;
+constexpr int32_t pt_mid_bn      = 128;
+constexpr int32_t pt_mid_threads = pt_mid_shape::threads;
+constexpr int32_t pt_mid_smem    = pt_mid_shape::smem;
 
-__global__ void __launch_bounds__(pt_threads, 2) pt_kernel(const pt_kargs k) {
+template <int32_t BM, int32_t BN, int32_t MI, int32_t NI> __device__ __forceinline__ void pt_cta(const pt_kargs & k) {
     extern __shared__ uint4 pt_sm[];
+    const int32_t tm = (k.p.rows + BM - 1) / BM, tn = (k.p.n + BN - 1) / BN;
+    int32_t       mt = 0, nt = 0;
+    fn::tc::grouped_tile(fn::tc::detail::cta_x(), tm, tn, pt_group, mt, nt);
+    float acc[MI * NI][8];
+    fn::tc::gemm_main<BM, BN, MI, NI>(k.p, mt * BM, nt * BN, reinterpret_cast<uint8_t *>(pt_sm),
+                                      fn::tc::b_plain{ k.p }, acc);
+    // the tile again after the loop (not kept live across it)
+    const int32_t tm2 = (fn::tc::detail::opaque(k.p.rows) + BM - 1) / BM;
+    const int32_t tn2 = (fn::tc::detail::opaque(k.p.n) + BN - 1) / BN;
+    fn::tc::grouped_tile(fn::tc::detail::cta_x(), tm2, tn2, pt_group, mt, nt);
     const auto epi = [&](int32_t row, int32_t c0, const float (&v)[4]) { pt_epi(k, row, c0, v); };
-    fn::tc::gemm_cta<pt_bn, 4, 4>(k.p, static_cast<int32_t>(blockIdx.y) * pt_shape::rows,
-                                  static_cast<int32_t>(blockIdx.x) * pt_bn, reinterpret_cast<uint8_t *>(pt_sm), epi);
+    fn::tc::gemm_epi<BM, BN, MI, NI>(k.p, mt * BM, nt * BN, acc, epi);
+}
+
+__global__ void __launch_bounds__(pt_threads, 1) pt_kernel(const pt_kargs k) {
+    pt_cta<128, 256, 4, 4>(k);
+}
+
+__global__ void __launch_bounds__(pt_mid_threads, 2) pt_mid_kernel(const pt_kargs k) {
+    pt_cta<128, 128, 4, 2>(k);
 }
 
 // MUP1 piece 2: a small read's tile, 64 x 64 of four warps (each 32 x 32), for at most 64 rows: a 64-row read's
@@ -893,6 +924,115 @@ template <bool W32 = false> __global__ void __launch_bounds__(256) pb_kernel(con
     }
 }
 
+// ---- PF1: the Layer-1 PLE products on the tensor cores (pd_ple_tc) -----------------------------------------------
+// pb_args's rows (the period mapping over two bases; Q8_0 as the file stores them, or BF16) to FP16 [n][k], a warp a
+// row: each weight formed exactly in F32 as pb_kernel forms it (d x q, or the BF16 widened), the row scaled by the
+// power of two that brings its largest magnitude into [2^14, 2^15) and rounded once (fn::tc::range_exp, as
+// pd_convert_bf16), col_s[row] = 2^-e for pd_tc's col_scale. Read twice (the maximum, then the conversion; L2 hits)
+__global__ void __launch_bounds__(256) pb_convert_kernel(const pb_args a, int32_t col0, int32_t nc, uint16_t * wt,
+                                                         float * col_s) {
+    const int32_t lr   = static_cast<int32_t>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    if (lr >= nc) {
+        return;
+    }
+    const int32_t row = col0 + lr;  // the output column (pb_args's row n)
+    uint4 *       dst = reinterpret_cast<uint4 *>(wt + int64_t(lr) * a.k);
+    float       m   = 0.0f;
+    const auto  bf  = [](uint32_t h) {
+        return __uint_as_float(h << 16);
+    };
+    if (a.q8) {
+        // a lane a 32-value block: its F16 d, then 32 int8 codes (2-byte aligned: 16-bit loads)
+        const uint8_t * src = pb_row_q8(a, row);
+        const int32_t   nb  = a.k / 32;
+        for (int32_t pass = 0; pass < 2; ++pass) {
+            const float sc = fn::tc::pow2(fn::tc::range_exp(m));
+            for (int32_t g = lane; g < nb; g += 32) {
+                const uint8_t *        blk = src + int64_t(g) * 34;
+                const unsigned short * cp  = reinterpret_cast<const unsigned short *>(blk + 2);
+                const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short *>(blk))));
+#pragma unroll
+                for (int32_t c = 0; c < 4; ++c) {  // 8 values a chunk
+                    float v[8];
+#pragma unroll
+                    for (int32_t j = 0; j < 4; ++j) {
+                        const unsigned short c2 = __ldg(cp + 4 * c + j);
+                        v[2 * j]                = static_cast<float>(static_cast<int8_t>(c2 & 0xffu)) * d;
+                        v[2 * j + 1]            = static_cast<float>(static_cast<int8_t>(c2 >> 8)) * d;
+                    }
+                    if (pass == 0) {
+#pragma unroll
+                        for (int32_t j = 0; j < 8; ++j) {
+                            m = fmaxf(m, fabsf(v[j]));
+                        }
+                    } else {
+                        dst[4 * g + c] =
+                            make_uint4(fn::tc::pack2(v[0] * sc, v[1] * sc), fn::tc::pack2(v[2] * sc, v[3] * sc),
+                                       fn::tc::pack2(v[4] * sc, v[5] * sc), fn::tc::pack2(v[6] * sc, v[7] * sc));
+                    }
+                }
+            }
+            if (pass == 0) {
+                m = fn::tc::warp_max(m);
+            }
+        }
+    } else {
+        const uint4 * src = reinterpret_cast<const uint4 *>(pb_row(a, row));
+        for (int32_t pass = 0; pass < 2; ++pass) {
+            const float sc = fn::tc::pow2(fn::tc::range_exp(m));
+            for (int32_t g = lane; g < a.k / 8; g += 32) {
+                const uint4    v    = __ldg(src + g);
+                const uint32_t x[4] = { v.x, v.y, v.z, v.w };
+                if (pass == 0) {
+#pragma unroll
+                    for (int32_t i = 0; i < 4; ++i) {
+                        m = fmaxf(m, fmaxf(fabsf(bf(x[i] & 0xffffu)), fabsf(bf(x[i] >> 16))));
+                    }
+                } else {
+                    dst[g] = make_uint4(fn::tc::pack2(bf(v.x & 0xffffu) * sc, bf(v.x >> 16) * sc),
+                                        fn::tc::pack2(bf(v.y & 0xffffu) * sc, bf(v.y >> 16) * sc),
+                                        fn::tc::pack2(bf(v.z & 0xffffu) * sc, bf(v.z >> 16) * sc),
+                                        fn::tc::pack2(bf(v.w & 0xffffu) * sc, bf(v.w >> 16) * sc));
+                }
+            }
+            if (pass == 0) {
+                m = fn::tc::warp_max(m);
+            }
+        }
+    }
+    if (lane == 0) {
+        col_s[lr] = fn::tc::pow2(-fn::tc::range_exp(m));
+    }
+}
+
+// F32 rows [rows][ldx] (k values) to FP16 [rows][k], a warp a row, each row scaled by its power of two as above;
+// row_s[row] = 2^-e for pd_tc's row_scale
+__global__ void __launch_bounds__(256) pb_x16_kernel(const float * x, int64_t ldx, int32_t rows, int32_t k,
+                                                     uint16_t * x16, float * row_s) {
+    const int32_t row  = static_cast<int32_t>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    if (row >= rows) {
+        return;
+    }
+    const float4 * src = reinterpret_cast<const float4 *>(x + int64_t(row) * ldx);
+    float          m   = 0.0f;
+    for (int32_t g = lane; g < k / 4; g += 32) {
+        const float4 v = __ldg(src + g);
+        m              = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    const int32_t e  = fn::tc::range_exp(fn::tc::warp_max(m));
+    const float   sc = fn::tc::pow2(e);
+    uint2 *       o  = reinterpret_cast<uint2 *>(x16 + int64_t(row) * k);
+    for (int32_t g = lane; g < k / 4; g += 32) {
+        const float4 v = __ldg(src + g);
+        o[g]           = make_uint2(fn::tc::pack2(v.x * sc, v.y * sc), fn::tc::pack2(v.z * sc, v.w * sc));
+    }
+    if (lane == 0) {
+        row_s[row] = fn::tc::pow2(-e);
+    }
+}
+
 __global__ void pd_glu_kernel(int32_t       rows,
                               int32_t       n,
                               const float * gate,
@@ -1165,18 +1305,46 @@ bool pt_make(const pt_args & a, bool need_w, void * stream, pt_kargs & k) {
 
 }  // namespace
 
+namespace {
+
+// the current device's SMs (72 on Carlos's cards), read once a device
+int32_t pt_sms() {
+    static std::atomic<int32_t> sms[16] = {};
+    int32_t                     dev     = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        return 72;
+    }
+    int32_t v = sms[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        v = cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && v > 0 ? v : 72;
+        sms[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+}  // namespace
+
 bool pd_tc(const pt_args & a, void * stream) {
     pt_kargs k = {};
     if (!pt_make(a, true, stream, k)) {
         return false;
     }
-    if (a.rows <= pt_small_shape::rows && !a.big_tile) {  // MUP1 piece 2: a small read's tile (the same outputs)
+    // MUP1 piece 2: a small read's tile (the same outputs)
+    if (a.rows <= pt_small_shape::rows && !a.big_tile && a.tile == 0) {
         const dim3 grid((a.n + pt_small_bn - 1) / pt_small_bn, 1);
         pt_small_kernel<<<grid, pt_small_threads, pt_small_smem, static_cast<cudaStream_t>(stream)>>>(k);
         return cudaPeekAtLastError() == cudaSuccess;
     }
-    const dim3 grid((a.n + pt_bn - 1) / pt_bn, (a.rows + pt_shape::rows - 1) / pt_shape::rows);
-    pt_kernel<<<grid, pt_threads, pt_smem, static_cast<cudaStream_t>(stream)>>>(k);
+    // PF1: 128 x 256 where the product is wide and its tiles fill the card at least twice (one CTA an SM), else
+    // 128 x 128 (two CTAs an SM); both grids linear in the grouped order
+    const int32_t tm  = (a.rows + pt_shape::rows - 1) / pt_shape::rows;
+    const int32_t big = tm * ((a.n + pt_bn - 1) / pt_bn);
+    if (a.tile == 3 || (a.tile != 2 && a.n >= 512 && a.rows >= 256 && big >= 2 * pt_sms())) {
+        pt_kernel<<<big, pt_threads, pt_smem, static_cast<cudaStream_t>(stream)>>>(k);
+    } else {
+        const int32_t mid = tm * ((a.n + pt_mid_bn - 1) / pt_mid_bn);
+        pt_mid_kernel<<<mid, pt_mid_threads, pt_mid_smem, static_cast<cudaStream_t>(stream)>>>(k);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -1231,8 +1399,21 @@ template <fmt F, pd_layout L> bool pq_launch(const pq_kargs & k, cudaStream_t s)
 
 }  // namespace
 
-bool pq_tc_attributes() {
+// PF1: the 8-warp tiles prefer the largest shared memory carveout (a hint to the driver; 128 x 128's two CTAs an SM take
+// 64 KiB). Their shared memory is at most 48 KiB a CTA, so no opt-in size is set
+namespace {
+bool pt_attributes() {
     bool ok = true;
+    for (void (*k)(pt_kargs) : { pt_kernel, pt_mid_kernel }) {
+        ok = ok && cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared) == cudaSuccess;
+    }
+    return ok;
+}
+}  // namespace
+
+bool pq_tc_attributes() {
+    bool ok = pt_attributes();
     for (const pd_layout lay : { pd_layout::dp2, pd_layout::ex1_down }) {
         for (const fmt f :
              { fmt::q4_k, fmt::q5_k, fmt::q6_k, fmt::iq4_xs, fmt::iq3_s, fmt::q8_0, fmt::iq4_nl, fmt::q2_0 }) {
@@ -1475,6 +1656,81 @@ bool pd_bf16(const pb_args & a, void * stream) {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+namespace {
+
+int64_t al256b(int64_t n) {
+    return (n + 255) / 256 * 256;
+}
+
+}  // namespace
+
+// x16 and its scales, then one block of the smaller of 256 columns and the product's N
+int64_t pd_ple_tc_bytes(int32_t rows, int32_t n_key, int32_t n_value, int32_t k) {
+    const int32_t nb = std::min(256, std::min(n_key, n_value));
+    return al256b(int64_t(rows) * k * 2) + al256b(int64_t(rows) * 4) + al256b(int64_t(nb) * k * 2) +
+           al256b(int64_t(nb) * 4);
+}
+
+bool pd_ple_tc(const pb_args & key, const pb_args & value, uint8_t * ws, int64_t ws_bytes, void * stream) {
+    const auto ok1 = [](const pb_args & a) {
+        return a.rows >= 1 && a.n >= 8 && a.n % 8 == 0 && a.k >= fn::tc::bk && a.k % fn::tc::bk == 0 && !a.f32 &&
+               al16(a.w_lo) && (a.w_hi == nullptr || al16(a.w_hi)) && a.out != nullptr && a.ld_out % 2 == 0 &&
+               a.ld_out >= a.n && (reinterpret_cast<uintptr_t>(a.out) & 7u) == 0 &&
+               (a.period <= 0 || (a.half > 0 && a.period % a.half == 0));
+    };
+    if (!ok1(key) || !ok1(value) || key.x != value.x || key.ldx != value.ldx || key.rows != value.rows ||
+        key.k != value.k || !al16(key.x) || key.ldx % 4 != 0 || ws == nullptr ||
+        (reinterpret_cast<uintptr_t>(ws) & 255u) != 0 ||
+        ws_bytes < pd_ple_tc_bytes(key.rows, key.n, value.n, key.k) || stream == nullptr) {
+        return reject("pd_ple_tc: shapes, pointers or the workspace");
+    }
+    const cudaStream_t s     = static_cast<cudaStream_t>(stream);
+    const int32_t      rows  = key.rows, k = key.k;
+    uint16_t * const   x16   = reinterpret_cast<uint16_t *>(ws);
+    float * const      row_s = reinterpret_cast<float *>(ws + al256b(int64_t(rows) * k * 2));
+    uint8_t * const    wb    = ws + al256b(int64_t(rows) * k * 2) + al256b(int64_t(rows) * 4);
+    // the column block: as many columns (a multiple of 256, or the whole N) as the rest of the workspace holds
+    const int64_t      left  = ws_bytes - (wb - ws);
+    const int64_t      per   = int64_t(k) * 2 + 4;
+    const int32_t      nb    = static_cast<int32_t>(std::max<int64_t>(256, (left - 512) / per / 256 * 256));
+    pb_x16_kernel<<<(rows + 7) / 8, 256, 0, s>>>(key.x, key.ldx, rows, k, x16, row_s);
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        return false;
+    }
+    for (const pb_args * a : { &key, &value }) {
+        for (int32_t c0 = 0; c0 < a->n; c0 += nb) {
+            const int32_t    nc  = std::min(nb, a->n - c0);
+            uint16_t * const w16 = reinterpret_cast<uint16_t *>(wb);
+            float * const    cs  = reinterpret_cast<float *>(wb + al256b(int64_t(nc) * k * 2));
+            if (al256b(int64_t(nc) * k * 2) + al256b(int64_t(nc) * 4) > left) {
+                return reject("pd_ple_tc: the workspace");
+            }
+            pb_convert_kernel<<<(nc + 7) / 8, 256, 0, s>>>(*a, c0, nc, w16, cs);
+            if (cudaPeekAtLastError() != cudaSuccess) {
+                return false;
+            }
+            pt_args t;
+            t.w          = w16;
+            t.n          = nc;
+            t.k          = k;
+            t.rows       = rows;
+            t.x.a0       = x16;
+            t.x.ld0      = k;
+            t.x.k_split  = k;
+            t.n_seg      = 1;
+            t.seg[0].out = a->out + c0;
+            t.seg[0].ld  = a->ld_out;
+            t.seg[0].end = nc;
+            t.col_scale  = cs;
+            t.row_scale  = row_s;
+            if (!pd_tc(t, stream)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool pd_glu(int32_t       rows,
             int32_t       n,
             const float * gate,
@@ -1528,16 +1784,18 @@ bool pd_kernel_resources(fmt f, pd_layout lay, pd_resources & r) {
     return true;
 }
 
-bool pd_tc_resources(pd_resources & r) {
+bool pd_tc_resources(pd_resources & r, int32_t which) {
     cudaFuncAttributes at   = {};
     int32_t            ctas = 0;
-    if (cudaFuncGetAttributes(&at, pt_kernel) != cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, pt_kernel, pt_threads, pt_smem) != cudaSuccess) {
+    void (*kern)(pt_kargs)  = which == 0 ? pt_kernel : pt_mid_kernel;
+    const int32_t th = which == 0 ? pt_threads : pt_mid_threads, sm = which == 0 ? pt_smem : pt_mid_smem;
+    if (!pt_attributes() || cudaFuncGetAttributes(&at, kern) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kern, th, sm) != cudaSuccess) {
         return false;
     }
     r.regs         = at.numRegs;
     r.local_bytes  = static_cast<int32_t>(at.localSizeBytes);
-    r.shared_bytes = static_cast<int32_t>(at.sharedSizeBytes) + pt_smem;
+    r.shared_bytes = static_cast<int32_t>(at.sharedSizeBytes) + sm;
     r.ctas_per_sm  = ctas;
     return true;
 }

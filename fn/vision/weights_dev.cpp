@@ -242,4 +242,143 @@ bool device_weights::upload(const host_weights & w,
     return true;
 }
 
+bool device_weights::place(int32_t dev, int32_t first, int32_t last, bool embed, bool mrg, void * arena,
+                           std::string & err) {
+    release();
+    if (first < 0 || last > vision::blocks || first > last || arena == nullptr) {
+        err = "vision place: no weights, a bad block range or no arena";
+        return false;
+    }
+    const weight_layout L = layout_weights(first, last, embed, mrg);
+    uint8_t *           base = static_cast<uint8_t *>(arena);
+    device                    = dev;
+    b0                        = first;
+    b1                        = last;
+    for (const weight_layout::block & x : L.blk) {
+        dev_block d;
+        d.ln1_w  = reinterpret_cast<const float *>(base + x.ln1_w);
+        d.ln1_b  = reinterpret_cast<const float *>(base + x.ln1_b);
+        d.ln2_w  = reinterpret_cast<const float *>(base + x.ln2_w);
+        d.ln2_b  = reinterpret_cast<const float *>(base + x.ln2_b);
+        d.qkv_b  = reinterpret_cast<const float *>(base + x.qkv_b);
+        d.o_b    = reinterpret_cast<const float *>(base + x.o_b);
+        d.up_b   = reinterpret_cast<const float *>(base + x.up_b);
+        d.down_b = reinterpret_cast<const float *>(base + x.down_b);
+        d.qkv    = reinterpret_cast<const uint16_t *>(base + x.qkv);
+        d.qkv_s  = reinterpret_cast<const float *>(base + x.qkv_s);
+        d.o      = reinterpret_cast<const uint16_t *>(base + x.o);
+        d.o_s    = reinterpret_cast<const float *>(base + x.o_s);
+        d.up     = reinterpret_cast<const uint16_t *>(base + x.up);
+        d.up_s   = reinterpret_cast<const float *>(base + x.up_s);
+        d.down   = reinterpret_cast<const uint16_t *>(base + x.down);
+        d.down_s = reinterpret_cast<const float *>(base + x.down_s);
+        blk.push_back(d);
+    }
+    if (embed) {
+        has_embed = true;
+        patch     = reinterpret_cast<const float *>(base + L.patch);
+        patch_b   = reinterpret_cast<const float *>(base + L.patch_b);
+        pos       = reinterpret_cast<const float *>(base + L.pos);
+    }
+    if (mrg) {
+        has_merger = true;
+        post_w     = reinterpret_cast<const float *>(base + L.post_w);
+        post_b     = reinterpret_cast<const float *>(base + L.post_b);
+        mm0_b      = reinterpret_cast<const float *>(base + L.mm0_b);
+        mm2_b      = reinterpret_cast<const float *>(base + L.mm2_b);
+        mm0        = reinterpret_cast<const uint16_t *>(base + L.mm0);
+        mm0_s      = reinterpret_cast<const float *>(base + L.mm0_s);
+        mm2        = reinterpret_cast<const uint16_t *>(base + L.mm2);
+        mm2_s      = reinterpret_cast<const float *>(base + L.mm2_s);
+    }
+    arena_ = arena;
+    owned_ = false;  // the borrower's arena: release() clears the pointers and frees nothing
+    bytes  = L.total;
+    return true;
+}
+
+bool device_weights::place_stages(int32_t dev, int32_t first, int32_t last, bool embed, bool mrg, void * arena,
+                                  const stage_plan & S, std::string & err) {
+    release();
+    const size_t want = size_t(last > first ? last - first : 0) + (mrg ? 1 : 0);
+    if (first < 0 || last > vision::blocks || first > last || arena == nullptr || S.stage.size() != want) {
+        err = "vision place: no weights, a bad block range, no arena or a stage plan that does not match the share";
+        return false;
+    }
+    const weight_layout L  = layout_weights(first, last, embed, mrg);
+    uint8_t *           base = static_cast<uint8_t *>(arena);
+    // a stage's bytes sit at the arena's head; a piece lands at its offset inside its own stage's span
+    device = dev;
+    b0     = first;
+    b1     = last;
+    for (size_t i = 0; i < L.blk.size(); ++i) {
+        const weight_layout::block & x = L.blk[i];
+        const auto                   P = [&](size_t off) {
+            return base + (off - S.stage[i].lo1);  // the block's first piece anchors the arena's head
+        };
+        dev_block d;
+        d.ln1_w  = reinterpret_cast<const float *>(P(x.ln1_w));
+        d.ln1_b  = reinterpret_cast<const float *>(P(x.ln1_b));
+        d.ln2_w  = reinterpret_cast<const float *>(P(x.ln2_w));
+        d.ln2_b  = reinterpret_cast<const float *>(P(x.ln2_b));
+        d.qkv_b  = reinterpret_cast<const float *>(P(x.qkv_b));
+        d.o_b    = reinterpret_cast<const float *>(P(x.o_b));
+        d.up_b   = reinterpret_cast<const float *>(P(x.up_b));
+        d.down_b = reinterpret_cast<const float *>(P(x.down_b));
+        d.qkv    = reinterpret_cast<const uint16_t *>(P(x.qkv));
+        d.qkv_s  = reinterpret_cast<const float *>(P(x.qkv_s));
+        d.o      = reinterpret_cast<const uint16_t *>(P(x.o));
+        d.o_s    = reinterpret_cast<const float *>(P(x.o_s));
+        d.up     = reinterpret_cast<const uint16_t *>(P(x.up));
+        d.up_s   = reinterpret_cast<const float *>(P(x.up_s));
+        d.down   = reinterpret_cast<const uint16_t *>(P(x.down));
+        d.down_s = reinterpret_cast<const float *>(P(x.down_s));
+        blk.push_back(d);
+    }
+    if (embed) {
+        const uint8_t * e = base + S.embed_off();  // stage 0's extra span, right after block b0's bytes
+        has_embed = true;
+        patch     = reinterpret_cast<const float *>(e);
+        patch_b   = reinterpret_cast<const float *>(e + (L.patch_b - L.patch));
+        pos       = reinterpret_cast<const float *>(e + (L.pos - L.patch));
+    }
+    if (mrg) {
+        const size_t  ms = S.merger_stage();
+        const size_t  r  = S.stage[ms].lo1;
+        has_merger = true;
+        post_w     = reinterpret_cast<const float *>(base + (L.post_w - r));
+        post_b     = reinterpret_cast<const float *>(base + (L.post_b - r));
+        mm0_b      = reinterpret_cast<const float *>(base + (L.mm0_b - r));
+        mm2_b      = reinterpret_cast<const float *>(base + (L.mm2_b - r));
+        mm0        = reinterpret_cast<const uint16_t *>(base + (L.mm0 - r));
+        mm0_s      = reinterpret_cast<const float *>(base + (L.mm0_s - r));
+        mm2        = reinterpret_cast<const uint16_t *>(base + (L.mm2 - r));
+        mm2_s      = reinterpret_cast<const float *>(base + (L.mm2_s - r));
+    }
+    arena_ = arena;
+    owned_ = false;  // the borrower's rotating arena: release() clears the pointers and frees nothing
+    bytes  = L.total;  // the pinned share's size (copy_to_host's datum; the arena itself is plan_stages' arena)
+    return true;
+}
+
+bool device_weights::copy_to_host(void * dst, std::string & err) const {
+    if (arena_ == nullptr || bytes == 0 || dst == nullptr) {
+        err = "vision weights: no share to copy to the host";
+        return false;
+    }
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (cudaSetDevice(device) != cudaSuccess) {
+        err = "vision weights: cannot select device " + std::to_string(device);
+        return false;
+    }
+    const bool ok = cudaMemcpy(dst, arena_, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    cudaSetDevice(prev);
+    if (!ok) {
+        err = std::string("vision weights: the host copy: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 }  // namespace fn::vision

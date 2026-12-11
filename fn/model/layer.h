@@ -62,6 +62,8 @@ struct hc_module {
     const uint8_t * q8_up = nullptr;
     // TTTS2: q8_down in hc.h's mixed layout (Q8_0 rows, BF16 inject rows; down2_q8_mix): UD-Q4_K_XL's target HC
     bool             q8_mix  = false;
+    // QFFL7 7A: w_down & w_up hold native IEEE FP16 weights (down2_f16 / up2_f16 / *_lanes)
+    bool             f16     = false;
 };
 
 // a dense quantized weight on a card: n_out rows of k weights, in DP2's packed layout once pack_dense has run (the
@@ -95,8 +97,9 @@ struct layer_weights {
     const float * idx_q_norm = nullptr;
     const float * idx_k_norm = nullptr;
     // FFN
-    const uint16_t * router = nullptr;    // [512][2560] BF16 (both cards)
-    const uint16_t * sh_gate_w = nullptr; // [1][2560] BF16 (both cards)
+    const uint16_t * router = nullptr;    // [NE][D] BF16 or F16 (QFFL7 7C, both cards)
+    const uint16_t * sh_gate_w = nullptr; // [1][D] BF16 or F16 (both cards)
+    bool router_f16 = false;              // QFFL7 7C: router & sh_gate_w stored as native IEEE FP16
     dense_weight sh_gate, sh_up;          // the shared expert's gate and up: DP2's packed layout (EX2 reads it)
     const uint8_t * ex_gate_up = nullptr; // [512][gate_up_bytes]
     const uint8_t * ex_down = nullptr;    // [512][down_bytes]
@@ -167,8 +170,10 @@ struct layer_state {
     // [c * kv_q8_scale_stride + g] (the part's base + 4 x the layer's QSA ordinal; fn/kernels/qsa/kv_q8.cuh)
     uint16_t * k_scale = nullptr;
     uint16_t * v_scale = nullptr;
-    uint16_t * idx_keys = nullptr;   // [cells][128] BF16 (index owner)
-    float * idx_summaries = nullptr; // tiled F32 (index owner)
+    uint16_t * idx_keys = nullptr;   // KVM1: 16-cell BF16 ring [16][128] (index owner)
+    float * idx_summaries = nullptr; // tiled F32 or tile-interleaved FP16 (index owner)
+    bool idx_f16 = false;            // KVM1 (Stage 2B): tile-interleaved FP16 summaries
+    int32_t idx_stride = 0;          // tile-interleaved stride S = (N_s + 1) & ~1 when idx_f16
     int32_t n_cells = 0;
     int32_t kv_attn = -1; // a QSA layer's attention index (layer / 4: kv_tier.h); -1 on a GDN layer
 };
@@ -619,7 +624,7 @@ step_status layer_card_step(card_ctx & c, const layer_weights & w, const layer_s
 
 // ---- FMU2: the joint round on one card (fn/xchg/xchg.h joint_rings) ----
 //
-// 2..4 slots' rounds of layer_max_rows rows each, as lanes of one stream: lane u's rows are the joint rows
+// 2..8 slots' rounds of layer_max_rows rows each, as lanes of one stream: lane u's rows are the joint rows
 // 5u .. 5u + 4. Each lane's frame (lane[u]) is its slot's card_ctx with the lane's ring (joint_rings::lane(u)), the
 // joint layer_ws's lane view (lane_ws; lane 0's is the joint frame's base) and the joint routing buffers' lane view
 // (ex.ids, ex.wts rows 5u ..); its state, descriptor depth and positions, committed slot and GDN selector stay its

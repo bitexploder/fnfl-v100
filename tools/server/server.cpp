@@ -135,10 +135,17 @@ int llama_server(common_params & params, int argc, char ** argv) {
 
     if (!is_router_server) {
         if (params.n_parallel < 0) {
-            SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
-
-            params.n_parallel = 4;
-            params.kv_unified = true;
+            const bool fnfl_single_slot = params.fnfl.cached_tp ||
+                                          (params.fnfl.kv_host && params.fnfl.single_card < 0) ||
+                                          (params.fnfl.single_card >= 0 && !params.fnfl.kv_host);
+            if (fnfl_single_slot) {
+                SRV_TRC("%s", "n_parallel is set to auto on an FNFL single-slot mode, using n_parallel = 1\n");
+                params.n_parallel = 1;
+            } else {
+                SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
+                params.n_parallel = 4;
+                params.kv_unified = true;
+            }
         }
     }
 

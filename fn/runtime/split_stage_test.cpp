@@ -412,7 +412,7 @@ bool make_set(const options & o, md::model & m, int32_t role, bool eager, stage_
         return false;
     }
     ss.pf = std::make_unique<prefiller>();
-    if (!ss.pf->init(*ss.t[0], m, err) || !ss.pf->init_lane(*ss.t[0], err)) {
+    if (!ss.pf->init(*ss.t[0], m, err) || (m.win.whole() && !ss.pf->init_lane(*ss.t[0], false, err))) {
         fprintf(stderr, "split-test: the prefiller: %s\n", err.c_str());
         return false;
     }
@@ -521,6 +521,7 @@ bool state_of(md::model & m, int32_t s, snapshot & snap, reader & rd, int32_t cu
         }
         return false;
     };
+    int32_t qsa_ord = 0;
     for (int32_t l = 0; l < fn::n_layer; ++l) {
         if (!m.win.layer(l)) {
             continue;
@@ -539,28 +540,37 @@ bool state_of(md::model & m, int32_t s, snapshot & snap, reader & rd, int32_t cu
             fprintf(stderr, "split-test: %s's KV parts\n", L.c_str());
             return false;
         }
-        part_hash("target index keys and summaries", L + " keys", L + " keys");
+        part_hash("index key rings", L + " key ring", L + " keys");
         part_hash("target index keys and summaries", L + " summaries", L + " summaries");
-        // the q8 scale rows hold every QSA layer's 4 groups a cell: this layer's columns only
+        // the q8 scale rows hold every QSA layer's 4 groups a cell: this layer's columns only (merged "KV scales" on
+        // boxes with <= 8 Q8 layers, or separate "K scales" / "V scales")
         const md::reserved_class * kv = m.state_class("target KV (K0)");
-        for (const char * sc : { "K scales", "V scales" }) {
-            for (int32_t p = 0; kv != nullptr && p < (int32_t) kv->plan.parts.size(); ++p) {
-                if (kv->plan.parts[size_t(p)].name != sc) {
-                    continue;
+        const int32_t ord = qsa_ord++;
+        auto extract_scales = [&](int32_t p, int32_t col, const char * label) {
+            for (int32_t c = 0; c < 2; ++c) {
+                const int64_t n = kv->live_bytes(p, c);
+                uint64_t      h = 0;
+                if (n > 0 && !rd.read(m.device[c], kv->part_ptr(p, c), size_t(n), h)) {
+                    return false;
                 }
-                for (int32_t c = 0; c < 2; ++c) {
-                    const int64_t n = kv->live_bytes(p, c);
-                    uint64_t      h = 0;
-                    if (n > 0 && !rd.read(m.device[c], kv->part_ptr(p, c), size_t(n), h)) {
-                        return false;
-                    }
-                    const int64_t        cells = n / (md::kv_q8_scale_stride * 2);
-                    const int32_t        col   = 4 * (l / fn::full_attn_interval);
-                    std::vector<uint8_t> cut(size_t(cells) * 8);
-                    for (int64_t q = 0; q < cells; ++q) {
-                        std::memcpy(&cut[size_t(q) * 8], &rd.host[size_t(q * md::kv_q8_scale_stride * 2 + col * 2)], 8);
-                    }
-                    snap.state[pre + L + " " + sc + " c" + std::to_string(c)] = hash_bytes(cut.data(), cut.size());
+                const int64_t        cells = n / (md::kv_q8_scale_stride * 2);
+                std::vector<uint8_t> cut(size_t(cells) * 8);
+                for (int64_t q = 0; q < cells; ++q) {
+                    std::memcpy(&cut[size_t(q) * 8], &rd.host[size_t(q * md::kv_q8_scale_stride * 2 + col * 2)], 8);
+                }
+                snap.state[pre + L + " " + label + " c" + std::to_string(c)] = hash_bytes(cut.data(), cut.size());
+            }
+            return true;
+        };
+        for (int32_t p = 0; kv != nullptr && p < (int32_t) kv->plan.parts.size(); ++p) {
+            const std::string & pn = kv->plan.parts[size_t(p)].name;
+            if (pn == "KV scales") {
+                if (!extract_scales(p, 4 * ord, "K scales") || !extract_scales(p, 32 + 4 * ord, "V scales")) {
+                    return false;
+                }
+            } else if (pn == "K scales" || pn == "V scales") {
+                if (!extract_scales(p, 4 * ord, pn.c_str())) {
+                    return false;
                 }
             }
         }
@@ -3105,8 +3115,8 @@ bool truncate_case(const options & o, bool eager, std::string & report) {
 // book's 8 entries), and the back's book of slot 2 is dropped (the boxes' books now differ in another slot). Slot 0's
 // follow-up, keeping all but the last token of its prompt, restores at 8,999 on both boxes with no restart.
 // (b) slot 2's follow-up, keeping all but its prompt's last token: the front restores at 15,999, the back has none:
-// the stages disagree, so both drop the slot's checkpoints and read it from token 0; the request does not fail, and
-// both boxes then hold the same checkpoints for it. Every step's tokens are the shell's (the state check)
+// the stages disagree, so both re-begin at the earlier position (F16P2b: min(front, back), here token 0); the request
+// does not fail, and both boxes then hold the same checkpoints for it. Every step's tokens are the shell's (the state check)
 bool books_case(const options & o, bool eager, std::string & report) {
     const int32_t k = 27;
     md::window wf, wb;
@@ -3856,7 +3866,7 @@ int fnfl_split_test(int argc, char ** argv) {
         if (("," + o.cases + ",").find(",books,") != std::string::npos) {
             std::string report;
             const bool ok = books_case(o, eager, report);
-            printf("split-test %s books (BG3: the checkpoint books a slot; a disagreement reads from token 0, k = 27): "
+            printf("split-test %s books (BG3: the checkpoint books a slot; a disagreement re-begins at min, k = 27): "
                    "%s: %s\n",
                    mname, report.c_str(), ok ? "PASS" : "FAIL");
             fflush(stdout);

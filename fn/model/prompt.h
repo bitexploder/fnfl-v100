@@ -50,15 +50,16 @@ constexpr int32_t prompt_piece_grid = 64;  // every cut sits on the 64-row grid 
 // for a layout of chunks of at most chunk_rows rows in halves of at most half_rows (prompt_path::layout); MX6: single
 // omits peer receive buffers and card 1's shared buffers (aliased to card 0 in set_links)
 int64_t prompt_arena_bytes(int32_t chunk_rows = prompt_chunk_rows, int32_t half_rows = prompt_half_rows,
-                           bool single = false, int32_t card = 0);
-// the replicas' bytes a card: the peer's half of the 96 target HC sublayers' coefficients and of PLE's, and the draft's
-// full enorm and hnorm; single (ME1, both logical cards on one device): the draft's full norms only, the peer's HC
-// and PLE tensors being read where they are resident
+                           bool single = false, int32_t card = 0, bool has_ple = true);
+// the replicas' bytes a card: the peer's half of the window's target HC sublayers' coefficients and of PLE's (when
+// w.ple()), and the draft's full enorm and hnorm (when w.head); single (ME1, both logical cards on one device): the
+// draft's full norms and prepared scales only, the peer's HC and PLE tensors being read where they are resident
 // TTTS3: the PLE key and value's replicas in their format (ple_kv: UD-Q4_K_XL's Q8_0), the taps F32 with ple_conv32
-// (TTTS2: twice the F16 bytes)
+// (TTTS2: twice the F16 bytes). KVM1: window-scoped to w
 int64_t prompt_replica_bytes(bool            single     = false,
                              fn::ple::kv_fmt ple_kv     = fn::ple::kv_fmt::bf16,
-                             bool            ple_conv32 = false);
+                             bool            ple_conv32 = false,
+                             const window &  w          = window());
 
 // the declared bulk call sites (design note section 4): host counters, one an enqueue
 enum class psite : int32_t {
@@ -92,13 +93,17 @@ const char *      psite_name(psite s);
 //   expert: gate/up and down each grouped (fn::experts ep_*_ladder, resident Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down;
 //           IQ formats and the expert service's staged or ring layers keep per-task), or per-task
 //   graph:  each unit (chunk_piece) one CUDA graph, captured once a key and replayed with its kernels' parameters
-//           updated (no stream capture), at most prompt_graph_rows rows, on the two-card path with no expert
+//           updated (no stream capture); PF1: chunk_layers' units a 4-layer period (all its sublayers and pieces)
+//           one graph, so each piece's P copy overlaps the next piece's compute inside it; at most
+//           prompt_graph_rows rows, on the two-card path with no expert
 //           service, no host-backed KV tier and no single-device pair; prompt_graphs(false) turns it off (the server's
 //           props switch)
 // Split K sums in another order, so routes agree within the families' FP64 bounds and section 5's KL line, not
 // bitwise; a route reruns bitwise.
 //   rung:   the smallest of 64, 128, .. 8,192 at least the chunk's rows (the graph cut-over; reported)
-constexpr int32_t prompt_graph_rows = 512;
+// PF1: every chunk size (was 512): the span graphs (chunk_layers' 4-layer periods) carry the P copies' overlap at
+// long prompts too
+constexpr int32_t prompt_graph_rows = prompt_chunk_rows;
 
 // the graph switch (process-wide; default on)
 void prompt_graphs(bool on);
@@ -386,7 +391,13 @@ class prompt_path {
     void set_links();
     bool fill_replicas(std::string & err);
     bool      prepare(std::string & err);  // APF1 Part 4: the prepared scales (fill_replicas' replicas read)
-    bool      unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j, std::string & err);
+    // PF1: a span of units (l0, sub0, j0) .. (l1 - 1, 1, last piece) when whole layers, or the one unit (l0, sub0, j0)
+    // when l1 is -1, as one graph (see unit_graph's comment in prompt.cpp)
+    struct unit_span {
+        int32_t l0 = 0, l1 = -1, sub0 = 0, j0 = 0;
+    };
+    bool      unit_graph(const prompt_chunk & c, const unit_span & u, std::string & err);
+    bool      span_eager(const prompt_chunk & c, const unit_span & u, std::string & err);
     bool      unit_eager(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j, std::string & err);
     // under a unit's capture: a wait on an event recorded before the capture is satisfied by the pre-join (skipped);
     // an event recorded during it is re-recorded after the replay. Outside a capture: the plain calls
@@ -439,6 +450,7 @@ class prompt_path {
     struct unit_graph_entry;
     std::unordered_map<uint64_t, std::shared_ptr<unit_graph_entry>> ugraphs_;
     uint64_t                      unit_key(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j) const;
+    uint64_t                      span_key(const prompt_chunk & c, const unit_span & u) const;
     int64_t                       graph_nodes_ = 0;
     int32_t *                     skew_host_   = nullptr;  // pinned [RC][10] (test_skew_experts)
     bool                          skew_        = false;

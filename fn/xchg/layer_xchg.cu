@@ -217,22 +217,24 @@ __global__ void __launch_bounds__(128) send_select_kernel(int32_t rows, const in
 
 // FMS2 (build item 3, W3): every lane's X-SELECT of the joint verify round in one launch each way, blockIdx.y the
 // lane (send) or blockIdx.x the lane (receive), each lane's message on its own lane ring's slot
-struct select_send_kargs {
-    const int32_t * offsets[max_lanes];
-    const uint32_t * body[max_lanes];
-    uint32_t * peer[max_lanes]; // the peer's slot of the lane's ring
+// F16P2b: N lane slots (lanes_cap)
+template <int N> struct select_send_kargs {
+    const int32_t * offsets[N];
+    const uint32_t * body[N];
+    uint32_t * peer[N]; // the peer's slot of the lane's ring
     int32_t rows;
 };
 
-struct select_recv_kargs {
-    uint32_t * slot[max_lanes]; // this card's slot of the lane's ring
-    int32_t * offsets[max_lanes];
-    uint32_t * body[max_lanes];
-    uint32_t * err[max_lanes]; // the lane ring's error word
+template <int N> struct select_recv_kargs {
+    uint32_t * slot[N]; // this card's slot of the lane's ring
+    int32_t * offsets[N];
+    uint32_t * body[N];
+    uint32_t * err[N]; // the lane ring's error word
     int32_t rows;
 };
 
-__global__ void __launch_bounds__(128) send_select_lanes_kernel(const __grid_constant__ select_send_kargs p) {
+template <int N>
+__global__ void __launch_bounds__(128) send_select_lanes_kernel(const __grid_constant__ select_send_kargs<N> p) {
     const int32_t k = static_cast<int32_t>(blockIdx.y);
     send_select_body(p.rows, p.offsets[k], p.body[k], p.peer[k]);
 }
@@ -302,8 +304,9 @@ __global__ void __launch_bounds__(select_recv_threads) recv_select_kernel(int32_
     recv_select_body(rows, slot, offsets, body, err);
 }
 
+template <int N>
 __global__ void __launch_bounds__(select_recv_threads)
-recv_select_lanes_kernel(const __grid_constant__ select_recv_kargs p) {
+recv_select_lanes_kernel(const __grid_constant__ select_recv_kargs<N> p) {
     const int32_t k = static_cast<int32_t>(blockIdx.x);
     recv_select_body(p.rows, p.slot[k], p.offsets[k], p.body[k], p.err[k]);
 }
@@ -550,18 +553,28 @@ bool send_select_lanes(int32_t lanes, int32_t rows, const int32_t * const * offs
         peer_slot == nullptr || stream == nullptr) {
         return false;
     }
-    select_send_kargs p = {};
-    p.rows = rows;
     for (int32_t k = 0; k < lanes; ++k) {
         if (offsets[k] == nullptr || !al16(body[k]) || !al16(peer_slot[k])) {
             return false;
         }
-        p.offsets[k] = offsets[k];
-        p.body[k] = body[k];
-        p.peer[k] = reinterpret_cast<uint32_t *>(peer_slot[k]); // words handled as bits
     }
-    const int32_t n4 = select_words(rows * select_row_words) / 4; // the longest message of B rows
-    send_select_lanes_kernel<<<dim3((n4 + 127) / 128, lanes), 128, 0, static_cast<cudaStream_t>(stream)>>>(p);
+    const auto send = [&](auto & p) {
+        p.rows = rows;
+        for (int32_t k = 0; k < lanes; ++k) {
+            p.offsets[k] = offsets[k];
+            p.body[k] = body[k];
+            p.peer[k] = reinterpret_cast<uint32_t *>(peer_slot[k]); // words handled as bits
+        }
+        const int32_t n4 = select_words(rows * select_row_words) / 4; // the longest message of B rows
+        send_select_lanes_kernel<<<dim3((n4 + 127) / 128, lanes), 128, 0, static_cast<cudaStream_t>(stream)>>>(p);
+    };
+    if (lanes_cap(lanes) == narrow_lanes) { // F16P2b: F16P1's parameter bytes up to 4 lanes
+        select_send_kargs<narrow_lanes> p = {};
+        send(p);
+    } else {
+        select_send_kargs<max_lanes> p = {};
+        send(p);
+    }
     return launched();
 }
 
@@ -571,19 +584,29 @@ bool recv_select_lanes(int32_t lanes, int32_t rows, float * const * slot, int32_
         err == nullptr || stream == nullptr) {
         return false;
     }
-    select_recv_kargs p = {};
-    p.rows = rows;
     for (int32_t k = 0; k < lanes; ++k) {
         if (!al16(slot[k]) || offsets[k] == nullptr || !al16(body[k]) || err[k] == nullptr) {
             return false;
         }
-        p.slot[k] = reinterpret_cast<uint32_t *>(slot[k]); // words handled as bits
-        p.offsets[k] = offsets[k];
-        p.body[k] = body[k];
-        p.err[k] = err[k];
     }
-    const int32_t n4 = select_words(rows * select_row_words) / 4; // the longest message of B rows
-    recv_select_lanes_kernel<<<lanes, (n4 + 31) / 32 * 32, 0, static_cast<cudaStream_t>(stream)>>>(p);
+    const auto recv = [&](auto & p) {
+        p.rows = rows;
+        for (int32_t k = 0; k < lanes; ++k) {
+            p.slot[k] = reinterpret_cast<uint32_t *>(slot[k]); // words handled as bits
+            p.offsets[k] = offsets[k];
+            p.body[k] = body[k];
+            p.err[k] = err[k];
+        }
+        const int32_t n4 = select_words(rows * select_row_words) / 4; // the longest message of B rows
+        recv_select_lanes_kernel<<<lanes, (n4 + 31) / 32 * 32, 0, static_cast<cudaStream_t>(stream)>>>(p);
+    };
+    if (lanes_cap(lanes) == narrow_lanes) { // F16P2b: F16P1's parameter bytes up to 4 lanes
+        select_recv_kargs<narrow_lanes> p = {};
+        recv(p);
+    } else {
+        select_recv_kargs<max_lanes> p = {};
+        recv(p);
+    }
     return launched();
 }
 

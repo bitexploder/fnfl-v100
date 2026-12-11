@@ -1228,6 +1228,10 @@ static utf8_argv make_utf8_argv() {
 }
 #endif
 
+static void fnfl_flag_deprecated(const char * old, const char * now) {
+    LOG_WRN("FNFL: %s is deprecated, use %s (same effect, same validation)\n", old, now);
+}
+
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
 #ifdef _WIN32
     auto utf8 = make_utf8_argv();
@@ -2532,6 +2536,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj.path = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ"));
+    // FNFL (VIS1B, Route B): the projector host-resident, the device share borrowed per image run
+    add_opt(common_arg(
+        {"--fnfl-mmproj-host"},
+        "FNFL (with --mmproj, whole box): keep the vision projector's converted weights in pinned host memory "
+        "(\"vision host weights (VIS1B)\", 865.1 MiB across the cards) and cudaMalloc its weight arena and encoder "
+        "scratch only while an image encodes, returning them when the image queue drains; a cudaMemGetInfo gate "
+        "refuses an image the cards cannot borrow for (default: off, the weights resident as today)",
+        [](common_params & params) {
+            params.fnfl.mmproj_host = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-mmproj-host-chunk"}, "N",
+        "FNFL: the encoder product chunk of --fnfl-mmproj-host's borrowed scratch (256..2048; 0: 1024). The margin "
+        "lever: the scratch a card is 274.0 / 247.0 / 233.5 MiB at 2048 / 1024 / 512",
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 256 || value > 2048)) {
+                throw std::invalid_argument("--fnfl-mmproj-host-chunk is 0 or 256..2048");
+            }
+            params.fnfl.mmproj_host_chunk = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-mmproj-host-stream"},
+        "FNFL (with --fnfl-mmproj-host): borrow the encoder weights in stages instead of the whole share - one "
+        "rotating device arena (the largest stage: 42.7 MiB on card 0 with the patch embedding, 63.1 MiB on card 1 "
+        "with the merger) H2D'd just before each block's kernels, the arena reused as the encoder advances. The "
+        "borrow gate counts scratch + one stage + 64 MiB of slack (~354 / 374 MiB a card at chunk 1024) instead of "
+        "scratch + the whole share (~733 / 719 MiB), so images serve at the full pool (default: off, the whole "
+        "share uploaded at borrow as today)",
+        [](common_params & params) {
+            params.fnfl.mmproj_host_stream = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-mmu", "--mmproj-url"}, "URL",
         "URL to a multimodal projector file. see tools/mtmd/README.md",
@@ -4254,6 +4292,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fnfl.kv_format = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-kv-format"}, "auto|f16|q8",
+        "FNFL (KVM1): the draft KV cache's format: q8 (group-64 int8 codes + FP16 scales), f16, or auto (default: "
+        "auto -> q8 when target KV is q8, f16 when target KV is bf16; q8 refused with --fnfl-single-card, "
+        "--fnfl-cached-tp or --fnfl-kv-host)",
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "f16" && value != "q8") {
+                throw std::invalid_argument("--fnfl-draft-kv-format is auto, f16 or q8");
+            }
+            params.fnfl.draft_kv_format = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-index-format"}, "f32|f16",
+        "FNFL (KVM1): QSA and draft index summary format: f32 (default) or f16 (tile-interleaved FP16 summaries, "
+        "supported on resident TP, TP2+TP2 split, and MEKV)",
+        [](common_params & params, const std::string & value) {
+            if (value != "f32" && value != "f16") {
+                throw std::invalid_argument("--fnfl-index-format is f32 or f16");
+            }
+            params.fnfl.index_format = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // TTTS1: the split across two boxes
     add_opt(common_arg({ "--fnfl-split-layer" }, "K",
                        "FNFL (TTTS1): split Flash-Next across two boxes at layer K (2..47): this server the leader, "
@@ -4363,6 +4424,151 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fnfl.spec_d = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    // FNFL (J10-T5b / J14): gated host n-gram lookup draft chain (fn/runtime/cascade_ngram.h, cascade_chain.h)
+    add_opt(common_arg(
+        {"--fnfl-draft-chain-ngram"}, "N",
+        "FNFL (J10-T5b/J14): host n-gram lookup order N (0 off, 1..4; default: 4; use --fnfl-draft-chain-mode off "
+        "to disable)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4) {
+                throw std::invalid_argument("--fnfl-draft-chain-ngram is 0..4");
+            }
+            params.fnfl.cascade_ngram = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-chain-cap"}, "N",
+        "FNFL (J10-T5b): entries the cascade lookup table keeps per order (default: 150000)",
+        [](common_params & params, int value) {
+            if (value < 1000 || value > 1000000) {
+                throw std::invalid_argument("--fnfl-draft-chain-cap is 1000..1000000");
+            }
+            params.fnfl.cascade_cap = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    // FNFL (J10-C / J14): how a cascade candidate joins the step. chain (mode 3, default): host-built gated n-gram
+    // draft prefix with zero GPU MTP draft passes on hits; off (mode 0) is the instant kill switch.
+    add_opt(common_arg(
+        {"--fnfl-draft-chain-mode"}, "MODE",
+        "FNFL (J10-C/J14): how host n-gram lookup joins the speculative step once --fnfl-draft-chain-ngram > 0: "
+        "off (disable completely) | append (one extra verify row while a row is free) | substitute (gated candidate "
+        "replaces the MTP chain's last draft slot) | chain (default: host-built gated n-gram draft prefix up to "
+        "--fnfl-draft-chain-depth links with zero MTP draft passes on hits, falling back to plain MTP on miss)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") {
+                params.fnfl.cascade_mode = 0;
+            } else if (value == "append") {
+                params.fnfl.cascade_mode = 1;
+            } else if (value == "substitute") {
+                params.fnfl.cascade_mode = 2;
+            } else if (value == "chain") {
+                params.fnfl.cascade_mode = 3;
+            } else {
+                throw std::invalid_argument("--fnfl-draft-chain-mode is off|append|substitute|chain");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-chain-depth"}, "N",
+        "FNFL (J14): chain mode (--fnfl-draft-chain-mode chain) only: the max gated ngram links a chain step "
+        "proposes (1..4, default: 3; never more verify rows than the plain step's, and a step with a chain miss "
+        "drafts as configured)",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 4) {
+                throw std::invalid_argument("--fnfl-draft-chain-depth is 1..4");
+            }
+            params.fnfl.cascade_chain = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-chain-min-gen"}, "N",
+        "FNFL (J17): chain mode (--fnfl-draft-chain-mode chain) only: band gate on chain drafting - a step may "
+        "draft through the chain only once its completion has already generated >= N tokens (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 1000000) {
+                throw std::invalid_argument("--fnfl-draft-chain-min-gen is 0..1000000");
+            }
+            params.fnfl.cascade_chain_min_gen = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-chain-lead"}, "N",
+        "FNFL (J10-C): substitute/chain gate: the successor lead (argmax margin) a lookup key must hold "
+        "(default: 2)",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 8) {
+                throw std::invalid_argument("--fnfl-draft-chain-lead is 1..8");
+            }
+            params.fnfl.cascade_lead = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-chain-min-order"}, "N",
+        "FNFL (J10-C): substitute/chain gate: the shortest lookup key allowed (default: 2)",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 4) {
+                throw std::invalid_argument("--fnfl-draft-chain-min-order is 1..4");
+            }
+            params.fnfl.cascade_min_order = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    // FNFL (J12): adaptive speculative depth from the lagging accept-rate stream (fn/runtime/adaptive_depth.h).
+    // 0 off (default): fixed --fnfl-spec-d semantics, bit-identical.
+    add_opt(common_arg(
+        {"--fnfl-draft-depth-max"}, "N",
+        "FNFL (J12): 0 off (default: fixed --fnfl-spec-d) | 1 on: lagging accept-rate controller adjusts "
+        "speculative depth around --fnfl-spec-d (AIMD, bounds 1..4, per-slot, host-side only; see "
+        "--fnfl-draft-depth-window/cooldown/margin)",
+        [](common_params & params, int value) {
+            if (value != 0 && value != 1) {
+                throw std::invalid_argument("--fnfl-draft-depth-max is 0|1");
+            }
+            params.fnfl.adaptive_d = value == 1;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-depth-window"}, "N",
+        "FNFL (J12): controller accept-rate / per-position EMA time constant in speculative steps (8..512; "
+        "default: 64)",
+        [](common_params & params, int value) {
+            if (value < 8 || value > 512) {
+                throw std::invalid_argument("--fnfl-draft-depth-window is 8..512");
+            }
+            params.fnfl.adaptive_window = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-depth-cooldown"}, "N",
+        "FNFL (J12): speculative steps between allowed adaptive depth policy changes (4..512; default: 64)",
+        [](common_params & params, int value) {
+            if (value < 4 || value > 512) {
+                throw std::invalid_argument("--fnfl-draft-depth-cooldown is 4..512");
+            }
+            params.fnfl.adaptive_cooldown = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-depth-margin"}, "N",
+        "FNFL (J12): EV hysteresis band a depth change must clear, per-mille of accepted tokens/step (0..400; "
+        "default: 50)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 400) {
+                throw std::invalid_argument("--fnfl-draft-depth-margin is 0..400");
+            }
+            params.fnfl.adaptive_margin = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-draft-chain-adaptive"}, "N",
+        "FNFL (J12): 0 off (default: --fnfl-draft-chain-min-order stays fixed) | 1 on: couple substitution gate "
+        "min-order to hit-quality / fired-rate EMAs within 2..4",
+        [](common_params & params, int value) {
+            if (value != 0 && value != 1) {
+                throw std::invalid_argument("--fnfl-draft-chain-adaptive is 0|1");
+            }
+            params.fnfl.cascade_adaptive = value == 1;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // FNFL (MUP1 piece 3): small reads beside writers in one step
     add_opt(
         common_arg(
@@ -4406,6 +4612,162 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("--fnfl-draft-attention is dense or sparse");
             }
             params.fnfl.draft_attention = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-state-cache"},
+        "FNFL (F16P3 s1): keep a slot's engine state in RAM when the GPU is about to lose it (a KV pool reclaim, or a "
+        "request that diverges from at least 1024 held tokens), never on a turn's release, and adopt it when a later "
+        "prompt extends it instead of reading it again; within --cache-ram MiB and the host budget (MemAvailable less "
+        "the PLE table and 2 GiB), dropped least recently used first (default: off)",
+        [](common_params & params) { params.fnfl.state_cache = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    // FNFL s10 deprecated spellings (kept so launchers written against the old names still load with identical validation):
+    add_opt(common_arg(
+        {"--fnfl-cascade-ngram"}, "N",
+        "[deprecated: use --fnfl-draft-chain-ngram] FNFL: host n-gram lookup order N (0..4)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-cascade-ngram", "--fnfl-draft-chain-ngram");
+            if (value < 0 || value > 4) {
+                throw std::invalid_argument("--fnfl-cascade-ngram is 0..4");
+            }
+            params.fnfl.cascade_ngram = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-cascade-cap"}, "N",
+        "[deprecated: use --fnfl-draft-chain-cap] FNFL: entries the cascade lookup table keeps per order",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-cascade-cap", "--fnfl-draft-chain-cap");
+            if (value < 1000 || value > 1000000) {
+                throw std::invalid_argument("--fnfl-cascade-cap is 1000..1000000");
+            }
+            params.fnfl.cascade_cap = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-cascade-mode"}, "MODE",
+        "[deprecated: use --fnfl-draft-chain-mode] FNFL: cascade mode (off|append|substitute|chain)",
+        [](common_params & params, const std::string & value) {
+            fnfl_flag_deprecated("--fnfl-cascade-mode", "--fnfl-draft-chain-mode");
+            if (value == "off") {
+                params.fnfl.cascade_mode = 0;
+            } else if (value == "append") {
+                params.fnfl.cascade_mode = 1;
+            } else if (value == "substitute") {
+                params.fnfl.cascade_mode = 2;
+            } else if (value == "chain") {
+                params.fnfl.cascade_mode = 3;
+            } else {
+                throw std::invalid_argument("--fnfl-cascade-mode is off|append|substitute|chain");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-cascade-chain"}, "N",
+        "[deprecated: use --fnfl-draft-chain-depth] FNFL: max gated ngram links a chain step proposes (1..4)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-cascade-chain", "--fnfl-draft-chain-depth");
+            if (value < 1 || value > 4) {
+                throw std::invalid_argument("--fnfl-cascade-chain is 1..4");
+            }
+            params.fnfl.cascade_chain = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-cascade-chain-min-gen"}, "N",
+        "[deprecated: use --fnfl-draft-chain-min-gen] FNFL: band gate on chain drafting (0..1000000)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-cascade-chain-min-gen", "--fnfl-draft-chain-min-gen");
+            if (value < 0 || value > 1000000) {
+                throw std::invalid_argument("--fnfl-cascade-chain-min-gen is 0..1000000");
+            }
+            params.fnfl.cascade_chain_min_gen = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-cascade-lead"}, "N",
+        "[deprecated: use --fnfl-draft-chain-lead] FNFL: substitute/chain gate successor lead (1..8)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-cascade-lead", "--fnfl-draft-chain-lead");
+            if (value < 1 || value > 8) {
+                throw std::invalid_argument("--fnfl-cascade-lead is 1..8");
+            }
+            params.fnfl.cascade_lead = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-cascade-min-order"}, "N",
+        "[deprecated: use --fnfl-draft-chain-min-order] FNFL: substitute/chain gate shortest key order (1..4)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-cascade-min-order", "--fnfl-draft-chain-min-order");
+            if (value < 1 || value > 4) {
+                throw std::invalid_argument("--fnfl-cascade-min-order is 1..4");
+            }
+            params.fnfl.cascade_min_order = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-cascade-adaptive"}, "N",
+        "[deprecated: use --fnfl-draft-chain-adaptive] FNFL: adaptive substitution gate coupling (0|1)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-cascade-adaptive", "--fnfl-draft-chain-adaptive");
+            if (value != 0 && value != 1) {
+                throw std::invalid_argument("--fnfl-cascade-adaptive is 0|1");
+            }
+            params.fnfl.cascade_adaptive = value == 1;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-adaptive-d"}, "N",
+        "[deprecated: use --fnfl-draft-depth-max] FNFL: adaptive speculative depth controller (0|1)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-adaptive-d", "--fnfl-draft-depth-max");
+            if (value != 0 && value != 1) {
+                throw std::invalid_argument("--fnfl-adaptive-d is 0|1");
+            }
+            params.fnfl.adaptive_d = value == 1;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-adaptive-window"}, "N",
+        "[deprecated: use --fnfl-draft-depth-window] FNFL: adaptive depth EMA window (8..512)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-adaptive-window", "--fnfl-draft-depth-window");
+            if (value < 8 || value > 512) {
+                throw std::invalid_argument("--fnfl-adaptive-window is 8..512");
+            }
+            params.fnfl.adaptive_window = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-adaptive-cooldown"}, "N",
+        "[deprecated: use --fnfl-draft-depth-cooldown] FNFL: adaptive depth policy cooldown (4..512)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-adaptive-cooldown", "--fnfl-draft-depth-cooldown");
+            if (value < 4 || value > 512) {
+                throw std::invalid_argument("--fnfl-adaptive-cooldown is 4..512");
+            }
+            params.fnfl.adaptive_cooldown = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-adaptive-margin"}, "N",
+        "[deprecated: use --fnfl-draft-depth-margin] FNFL: adaptive depth EV hysteresis band (0..400)",
+        [](common_params & params, int value) {
+            fnfl_flag_deprecated("--fnfl-adaptive-margin", "--fnfl-draft-depth-margin");
+            if (value < 0 || value > 400) {
+                throw std::invalid_argument("--fnfl-adaptive-margin is 0..400");
+            }
+            params.fnfl.adaptive_margin = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-pc"},
+        "[deprecated: use --fnfl-state-cache] FNFL: keep a slot's engine state in RAM",
+        [](common_params & params) {
+            fnfl_flag_deprecated("--fnfl-pc", "--fnfl-state-cache");
+            params.fnfl.state_cache = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

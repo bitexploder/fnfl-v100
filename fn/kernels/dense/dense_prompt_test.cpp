@@ -613,6 +613,21 @@ bool check_tc(const matrix & m,
         tiles_note =
             tiles ? "; the 64 x 64 tile bitwise the 128 x 128 tile's" : "; 64 x 64 TILE DIFFERS from 128 x 128";
     }
+    // PF1: the 8-warp tiles (128 x 128, 128 x 256) bitwise the size's choice at every case's rows
+    for (const int32_t t : { 2, 3 }) {
+        std::vector<float> o8;
+        a.tile         = t;
+        const bool ran = run(o8);
+        a.tile         = 0;
+        if (!ran) {
+            v.put(name, false, "8-warp tile launch failed");
+            return false;
+        }
+        const bool eq = std::memcmp(out.data(), o8.data(), out.size() * 4) == 0;
+        tiles         = tiles && eq;
+        tiles_note += eq ? (t == 2 ? "; 128 x 128 bitwise" : "; 128 x 256 bitwise") :
+                           (t == 2 ? "; 128 x 128 TILE DIFFERS" : "; 128 x 256 TILE DIFFERS");
+    }
     // PB3: one segment also written as FP16 (out16, the P payload): bitwise the F32 output rounded to nearest even,
     // the error word clear (every value is in range)
     bool p16 = true;
@@ -1384,10 +1399,12 @@ int fnfl_pd_test(int device, const char * mode) {
     check_glu(san ? 3 : 200, 320, v);
     check_route(san ? 3 : 1536, v);
     pd_resources pr{};
-    if (pd_tc_resources(pr)) {
-        // reported, not judged (PB3 Amendment 3: resources are a cost)
-        printf("pd-test: pd_tc resources: %d regs, %d B local, %d B shared, %d CTA/SM\n", pr.regs, pr.local_bytes,
-               pr.shared_bytes, pr.ctas_per_sm);
+    for (int32_t which = 0; which < 2; ++which) {
+        if (pd_tc_resources(pr, which)) {
+            // reported, not judged (PB3 Amendment 3: resources are a cost)
+            printf("pd-test: pd_tc %s resources: %d regs, %d B local, %d B shared, %d CTA/SM\n",
+                   which == 0 ? "128 x 256" : "128 x 128", pr.regs, pr.local_bytes, pr.shared_bytes, pr.ctas_per_sm);
+        }
     }
     // APF1 Part 4: the fused route's instances (reported, not judged)
     for (const fmt f : { fmt::q8_0, fmt::q4_k, fmt::q5_k, fmt::q6_k, fmt::iq4_xs, fmt::iq3_s }) {

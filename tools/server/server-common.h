@@ -244,9 +244,12 @@ struct server_chat_params {
 const char * get_media_marker();
 
 // VIS1 Stage B: images a request at most (fn/vision's limits; more is a 400)
-constexpr int32_t max_request_images   = 8;
-// VIS1 Stage B: the request body limit with --mmproj (the ticket's "about 213 MB": eight 20 MB images in base64,
-// 8 x 26,666,668 bytes, plus 8 MiB for the rest of the request); without it httplib's default (100 MB) stands
+// 16, not the reference's 8: an agent turn is one user upload plus its tool screenshots, and a client that batches
+// its tool results sends them in one request (measured on ours: 400s from pi turns carrying 9+ screenshots). The
+// request body limit below scales with this constant.
+constexpr int32_t max_request_images   = 16;
+// VIS1 Stage B: the request body limit with --mmproj (about 435 MB with 16 images: 20 MB images in base64,
+// 16 x 26,666,668 bytes, plus 8 MiB for the rest of the request); without it httplib's default (100 MB) stands
 constexpr size_t  max_image_body_bytes = size_t(max_request_images) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
 
 // used by /completions endpoint
@@ -470,6 +473,19 @@ struct server_metrics {
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
+    // J12 (adaptive depth): the engine's spec_d actually used per speculative step, and the depth policy
+    // changes seen from the step ledger (host-side telemetry; zero while --fnfl-adaptive-d 0)
+    uint64_t fnfl_adaptive_d_hist[5] = {0, 0, 0, 0, 0};
+    uint64_t fnfl_adaptive_changes   = 0;
+    // J14 (cascade chain): the chain census of the finished requests - chain steps run, their link lengths 1..4,
+    // and the committed links (host-side telemetry; zero unless --fnfl-cascade-mode chain actually ran chain steps)
+    uint64_t fnfl_chain_steps       = 0;
+    uint64_t fnfl_chain_len_hist[5] = {0, 0, 0, 0, 0};
+    uint64_t fnfl_chain_hits        = 0;
+    // J17 (band gate): chain-eligible steps refused by --fnfl-cascade-chain-min-gen, and the gate value the
+    // window ran with (gauge, the configured knob; both zero unless mode 3 actually ran)
+    uint64_t fnfl_chain_gated       = 0;
+    uint64_t fnfl_chain_gate_min_gen = 0;
 
     void init() {
         t_start = ggml_time_us();

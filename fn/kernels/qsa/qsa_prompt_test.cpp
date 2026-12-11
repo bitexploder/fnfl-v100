@@ -674,26 +674,48 @@ int fnfl_qsp_test(int device, const char * mode, bool q8) {
     for (float & f : qn) {
         f = static_cast<float>(r.uniform(0.5, 1.5));
     }
-    // the raw keys: the prompt write (bitwise bf16 of the F32 keys) over the first cells, the rest as stored
+    // KVM1: 16-cell BF16 key ring tail write (qsp_tail_keys) and prompt-form summary_update (reading leading cells from
+    // the ring and new cells directly from F32 ik) across all pos0 % 4 and rows % 4 combinations, plus wrap-around
     std::vector<float> ik(size_t(1536) * KD);
     for (size_t i = 0; i < ik.size(); ++i) {
         ik[i] = static_cast<float>(r.normal());
     }
     dbuf                  dik(ik.size() * 4);
+    dbuf                  dring(qsa::key_ring_bytes);
     std::vector<uint16_t> kback;
-    if (!fx.dkeys.put(fx.keys) || !fx.dkn.put(kn) || !fx.dqn.put(qn) || !dik.put(ik) ||
-        !qsa::qsp_keys(1536, 4000, dik.as<float>(), fx.dkeys.as<uint16_t>(), fx.cells, fn::ptest::test_stream()) ||
-        !cuda_ok(cudaDeviceSynchronize(), "keys") || !fx.dkeys.get(kback, fx.keys.size())) {
+    if (!fx.dkeys.put(fx.keys) || !fx.dkn.put(kn) || !fx.dqn.put(qn) || !dik.put(ik)) {
         v.put("setup", false, "a launch or copy failed");
         return v.finish();
     }
     int64_t kbad = 0;
-    for (int64_t i = 0; i < int64_t(1536) * KD; ++i) {
-        kbad += kback[size_t(4000) * KD + size_t(i)] == fn::quant::f32_to_bf16(ik[size_t(i)]) ? 0 : 1;
-        fx.keys[size_t(4000) * KD + size_t(i)] = kback[size_t(4000) * KD + size_t(i)];
+    for (int32_t pos0 : { 4000, 4001, 4002, 4003, 4014, 4015 }) {
+        for (int32_t nr : { 1, 2, 3, 4, 5, 19, 1536 }) {
+            if (pos0 + nr > fx.cells) {
+                continue;
+            }
+            const int32_t tail = (pos0 + nr) % 4;
+            const int32_t base = (pos0 + nr - tail) & qsa::key_ring_mask;
+            std::vector<uint16_t> ring0(size_t(qsa::key_ring_cells) * KD, 0x5555u);
+            if (!dring.put(ring0) ||
+                !qsa::qsp_tail_keys(nr, pos0, dik.as<float>(), dring.as<uint16_t>(), qsa::key_ring_mask,
+                                    fn::ptest::test_stream()) ||
+                !cuda_ok(cudaDeviceSynchronize(), "tail keys") || !dring.get(kback, ring0.size())) {
+                v.put("setup", false, "qsp_tail_keys failed");
+                return v.finish();
+            }
+            for (int32_t j = 0; j < tail; ++j) {
+                const int32_t src_row = pos0 + nr - tail + j - pos0;
+                const int32_t slot    = (base + j) & qsa::key_ring_mask;
+                for (int32_t e = 0; e < KD; ++e) {
+                    const uint16_t want = src_row >= 0 ? fn::quant::f32_to_bf16(ik[size_t(src_row) * KD + size_t(e)])
+                                                       : uint16_t(0x5555u);
+                    kbad += kback[size_t(slot) * KD + size_t(e)] == want ? 0 : 1;
+                }
+            }
+        }
     }
-    v.put("raw keys", kbad == 0, std::to_string(kbad) + " of " + std::to_string(1536 * KD) + " not bf16(ik)");
-    // the summaries of every block by QA1b's cache form (the prompt path's pooling)
+    v.put("tail keys ring", kbad == 0, std::to_string(kbad) + " mismatched tail key elements across pos0/rows");
+    // the summaries of every block by QA1b's cache form (linear keys array in unit test)
     qsa::update_args ua;
     ua.keys      = fx.dkeys.as<uint16_t>();
     ua.k_norm    = fx.dkn.as<float>();
@@ -704,6 +726,57 @@ int fnfl_qsp_test(int device, const char * mode, bool q8) {
     if (!qsa::summary_update(ua, fn::ptest::test_stream()) || !cuda_ok(cudaDeviceSynchronize(), "summaries")) {
         v.put("setup", false, "a launch or copy failed");
         return v.finish();
+    }
+    // KVM1: verify prompt-form summary_update (reading leading cells from 16-cell ring and new cells from F32 ik)
+    // matches linear summary_update bitwise for pos0 % 4 in {0, 1, 2, 3}
+    {
+        const size_t          sbytes = qsa::summary_bytes(fx.cells / 4);
+        dbuf                  dsum_p(sbytes);
+        std::vector<float>    s_ref, s_got;
+        int64_t               pdiff = 0;
+        for (int32_t p0 : { 4000, 4001, 4002, 4003 }) {
+            const int32_t nr = 133;
+            const int32_t b0 = p0 / 4, b1 = (p0 + nr) / 4;
+            std::vector<uint16_t> lin = fx.keys;
+            std::vector<uint16_t> ring0(size_t(qsa::key_ring_cells) * KD, 0x5555u);
+            for (int32_t c = b0 * 4; c < p0; ++c) {
+                std::memcpy(&ring0[size_t(c & qsa::key_ring_mask) * KD], &lin[size_t(c) * KD], size_t(KD) * 2);
+            }
+            for (int32_t r0 = 0; r0 < nr; ++r0) {
+                for (int32_t e = 0; e < KD; ++e) {
+                    lin[size_t(p0 + r0) * KD + size_t(e)] = fn::quant::f32_to_bf16(ik[size_t(r0) * KD + size_t(e)]);
+                }
+            }
+            dbuf dlin(lin.size() * 2);
+            dbuf dsum_r(sbytes);
+            qsa::update_args ur = ua;
+            ur.keys             = dlin.as<uint16_t>();
+            ur.summaries        = dsum_r.as<float>();
+            ur.first            = b0;
+            ur.count            = b1 - b0;
+            qsa::update_args up = ua;
+            up.keys             = dring.as<uint16_t>();
+            up.summaries        = dsum_p.as<float>();
+            up.first            = b0;
+            up.count            = b1 - b0;
+            up.ik               = dik.as<float>();
+            up.new_first        = p0;
+            up.n_new            = nr;
+            if (!dlin.put(lin) || !dring.put(ring0) ||
+                !cuda_ok(cudaMemset(dsum_r.p, 0, sbytes), "zero") ||
+                !cuda_ok(cudaMemset(dsum_p.p, 0, sbytes), "zero") ||
+                !qsa::summary_update(ur, fn::ptest::test_stream()) ||
+                !qsa::summary_update(up, fn::ptest::test_stream()) ||
+                !cuda_ok(cudaDeviceSynchronize(), "prompt summary") ||
+                !dsum_r.get(s_ref, sbytes / 4) || !dsum_p.get(s_got, sbytes / 4)) {
+                v.put("setup", false, "prompt summary check failed");
+                return v.finish();
+            }
+            for (size_t i = 0; i < s_ref.size(); ++i) {
+                pdiff += std::memcmp(&s_ref[i], &s_got[i], 4) != 0 ? 1 : 0;
+            }
+        }
+        v.put("prompt ring summaries", pdiff == 0, std::to_string(pdiff) + " differing summary floats");
     }
     // KV8's quantizer stress rows (fn/quant/kv_q8_ref.h) as the rows' v: in q8 the codes and scales bitwise the CPU
     // quantizer's, in BF16 bitwise bf16(v)

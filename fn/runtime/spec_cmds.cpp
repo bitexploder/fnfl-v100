@@ -184,12 +184,42 @@ bool index_hash(rt::target & t, md::model & m, int32_t c, int64_t n, uint64_t & 
     if (d.idx_keys == nullptr) {
         return true; // a dense-only target holds no draft index
     }
+    const int32_t tail = static_cast<int32_t>(n % fn::qsa::ratio);
+    const int32_t base = static_cast<int32_t>((n - tail) & fn::qsa::key_ring_mask);
     if (!cuda_ok(cudaSetDevice(m.device[c]), "device") ||
-        !get(u, static_cast<const uint16_t *>(d.idx_keys), size_t(n) * fn::qsa::head_dim) ||
-        !get(f, static_cast<const float *>(d.idx_summ), fn::qsa::summary_bytes(blocks) / 4)) {
+        (tail > 0 && !get(u, static_cast<const uint16_t *>(d.idx_keys) + size_t(base) * fn::qsa::head_dim,
+                          size_t(tail) * fn::qsa::head_dim))) {
         return false;
     }
+    if (tail == 0) {
+        u.clear();
+    }
     hk = hash_bytes(hk, u.data(), u.size() * 2);
+    if (d.idx_f16) {
+        const int32_t n_tiles = (blocks + fn::qsa::tile_blocks - 1) / fn::qsa::tile_blocks;
+        std::vector<uint16_t> tile16(size_t(fn::qsa::tile_u4_f16) * 8);
+        std::vector<uint16_t> one16(size_t(fn::qsa::head_dim));
+        const uint8_t * sbase = reinterpret_cast<const uint8_t *>(d.idx_summ);
+        for (int32_t t0 = 0; t0 < n_tiles; ++t0) {
+            const uint16_t * tp = reinterpret_cast<const uint16_t *>(
+                sbase + int64_t(t0) * d.idx_stride * fn::qsa::tile_bytes_f16);
+            if (!get(tile16, tp, tile16.size())) {
+                return false;
+            }
+            const int32_t b_end = std::min(blocks, (t0 + 1) * fn::qsa::tile_blocks);
+            for (int32_t b = t0 * fn::qsa::tile_blocks; b < b_end; ++b) {
+                const int32_t lb = b % fn::qsa::tile_blocks;
+                for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
+                    one16[size_t(e)] = tile16[size_t(e / 8) * 256 + size_t(lb) * 8 + size_t(e % 8)];
+                }
+                hs = hash_bytes(hs, one16.data(), one16.size() * 2);
+            }
+        }
+        return true;
+    }
+    if (!get(f, static_cast<const float *>(d.idx_summ), fn::qsa::summary_bytes(blocks) / 4)) {
+        return false;
+    }
     for (int32_t b = 0; b < blocks; ++b) {
         for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
             one[size_t(e)] = f[size_t(b / 32) * 4096 + size_t(e / 4) * 128 + size_t(b % 32) * 4 + size_t(e % 4)];
@@ -213,15 +243,36 @@ bool snapshot(rt::target & t, md::model & m, state_hash & s) {
     }
     for (int32_t c = 0; c < 2; ++c) {
         md::draft_card & d = t.draft(c);
-        if (!cuda_ok(cudaSetDevice(m.device[c]), "device") || s.draft_n < 0 ||
-            !get(u, d.k_cache, size_t(s.draft_n) * 256)) {
+        if (!cuda_ok(cudaSetDevice(m.device[c]), "device") || s.draft_n < 0) {
             return false;
         }
-        s.h[7] = hash_bytes(s.h[7] ^ uint64_t(c), u.data(), u.size() * 2);
-        if (!get(u, d.v_cache, size_t(s.draft_n) * 256)) {
-            return false;
+        if (d.kv_q8) {
+            std::vector<uint8_t> b8;
+            std::vector<uint16_t> sc(size_t(s.draft_n) * 4);
+            if (!get(b8, reinterpret_cast<const uint8_t *>(d.k_cache), size_t(s.draft_n) * 256) ||
+                (s.draft_n > 0 && !cuda_ok(cudaMemcpy2D(sc.data(), 8, d.k_scale, size_t(md::kv_q8_scale_stride) * 2, 8,
+                                                        size_t(s.draft_n), cudaMemcpyDeviceToHost),
+                                           "draft k scales"))) {
+                return false;
+            }
+            s.h[7] = hash_bytes(hash_bytes(s.h[7] ^ uint64_t(c), b8.data(), b8.size()), sc.data(), sc.size() * 2);
+            if (!get(b8, reinterpret_cast<const uint8_t *>(d.v_cache), size_t(s.draft_n) * 256) ||
+                (s.draft_n > 0 && !cuda_ok(cudaMemcpy2D(sc.data(), 8, d.v_scale, size_t(md::kv_q8_scale_stride) * 2, 8,
+                                                        size_t(s.draft_n), cudaMemcpyDeviceToHost),
+                                           "draft v scales"))) {
+                return false;
+            }
+            s.h[8] = hash_bytes(hash_bytes(s.h[8] ^ uint64_t(c), b8.data(), b8.size()), sc.data(), sc.size() * 2);
+        } else {
+            if (!get(u, d.k_cache, size_t(s.draft_n) * 256)) {
+                return false;
+            }
+            s.h[7] = hash_bytes(s.h[7] ^ uint64_t(c), u.data(), u.size() * 2);
+            if (!get(u, d.v_cache, size_t(s.draft_n) * 256)) {
+                return false;
+            }
+            s.h[8] = hash_bytes(s.h[8] ^ uint64_t(c), u.data(), u.size() * 2);
         }
-        s.h[8] = hash_bytes(s.h[8] ^ uint64_t(c), u.data(), u.size() * 2);
         if (!get(f, d.carry_prev, size_t(4) * 1280)) {
             return false;
         }
@@ -2923,8 +2974,11 @@ int fnfl_spec_ab(const fnfl_target_args & a) {
             bool ok = t.index_n() >= n && t.draft_n() >= n && sync_cards(t, mm);
             for (int32_t c = 0; c < 2 && ok; ++c) {
                 const md::draft_card & dc = t.draft(c);
+                const int32_t tail = static_cast<int32_t>(n % fn::qsa::ratio);
+                const int32_t base = static_cast<int32_t>((n - tail) & fn::qsa::key_ring_mask);
                 ok = cuda_ok(cudaSetDevice(mm.device[c]), "device") &&
-                     get(x.k[c], static_cast<const uint16_t *>(dc.idx_keys), size_t(n) * hd) &&
+                     (tail == 0 || get(x.k[c], static_cast<const uint16_t *>(dc.idx_keys) + size_t(base) * hd,
+                                       size_t(tail) * hd)) &&
                      get(x.s[c], static_cast<const float *>(dc.idx_summ), fn::qsa::summary_bytes(nb) / 4) &&
                      get(x.kv[c], static_cast<const uint16_t *>(dc.k_cache), size_t(n) * 256) &&
                      get(x.vv[c], static_cast<const uint16_t *>(dc.v_cache), size_t(n) * 256);
@@ -2987,9 +3041,12 @@ int fnfl_spec_ab(const fnfl_target_args & a) {
                      first.c_str(), static_cast<long long>(bits), finite ? "" : "; NOT FINITE");
             return std::string(s);
         };
-        const std::string lk = line("index keys (cells)", n, hd, [&](int32_t c, int64_t i, int32_t j, bool p) {
-            return bf((p ? pro : dec).k[c][size_t(i) * hd + size_t(j)]);
-        });
+        const int32_t tail = static_cast<int32_t>(n % fn::qsa::ratio);
+        const std::string lk = tail > 0
+            ? line("index key tail (cells)", tail, hd, [&](int32_t c, int64_t i, int32_t j, bool p) {
+                  return bf((p ? pro : dec).k[c][size_t(i) * hd + size_t(j)]);
+              })
+            : "index key tail: 0 cells (block-aligned)";
         const std::string ls = line("summaries (blocks)", nb, hd, [&](int32_t c, int64_t i, int32_t j, bool p) {
             return summ((p ? pro : dec).s[c], static_cast<int32_t>(i), j);
         });

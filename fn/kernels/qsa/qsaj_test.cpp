@@ -189,8 +189,12 @@ bool make_lane(env & e, int32_t k, int32_t cells, int32_t depth, bool q8, uint32
     const auto sentinel = [&]() {
         l.b.back()->init.assign(l.b.back()->n, sentinel_byte);
     };
-    l.keys = add(l.b, e.dev0, c * IH, bf16s(g, c * IH, -2.0f, 2.0f), ok);
-    cells_after(IH * 2);
+    l.keys = add(l.b, e.dev0, size_t(fn::qsa::key_ring_cells) * IH,
+                 bf16s(g, size_t(fn::qsa::key_ring_cells) * IH, -2.0f, 2.0f), ok);
+    for (int32_t j = rr; j < R; ++j) {
+        const size_t slot = static_cast<size_t>((depth + j) & fn::qsa::key_ring_mask);
+        l.kept.push_back({ l.b.size() - 1, slot * IH * 2, IH * 2 });
+    }
     l.sums = add(l.b, e.dev0, sum_floats, uniform(g, sum_floats, -1.0f, 1.0f), ok);
     l.ik   = add(l.b, e.dev0, size_t(R) * IH, nan_tail(uniform(g, size_t(R) * IH, -2.0f, 2.0f), rr, IH), ok);
     tail(IH * 4);
@@ -470,9 +474,13 @@ bool run_case(env & e, const case_cfg & cf, uint32_t seed, int32_t rr) {
         printf("qsaj-test R%d %s: lone runs FAIL\n", rr, cf.name);
         return false;
     }
-    printf("qsaj-test R%d %s: depths %d, %d, %d, %d; cells %d, %d, %d, %d; the lone score D a lane %s\n", rr, cf.name,
-           cf.depth[0], cf.depth[1], cf.depth[2], cf.depth[3], cf.cells[0], cf.cells[1], cf.cells[2], cf.cells[3],
-           lone_d.c_str());
+    std::string depths, cells;  // F16P2: every lane's
+    for (int32_t k = 0; k < U_MAX; ++k) {
+        depths += (k ? ", " : "") + std::to_string(cf.depth[k]);
+        cells += (k ? ", " : "") + std::to_string(cf.cells[k]);
+    }
+    printf("qsaj-test R%d %s: depths %s; cells %s; the lone score D a lane %s\n", rr, cf.name, depths.c_str(),
+           cells.c_str(), lone_d.c_str());
     bool pass = true;
     for (int32_t U = 2; U <= U_MAX && ok; ++U) {
         const std::vector<int32_t> ds = cf.sweep ? std::vector<int32_t>{0, 4, 8, 16} : std::vector<int32_t>{0};
@@ -544,9 +552,9 @@ bool rejects(env & e) {
     };
     ok = ok && cuda_ok(cudaSetDevice(e.dev0), "cudaSetDevice");
     refuse(fn::qsa::summary_update_lanes(1, ua, nullptr, e.s0));
-    refuse(fn::qsa::summary_update_lanes(5, ua, nullptr, e.s0));
+    refuse(fn::qsa::summary_update_lanes(U_MAX + 1, ua, nullptr, e.s0));
     refuse(fn::qsa::select_lanes(1, R, sa, e.s0));
-    refuse(fn::qsa::select_lanes(5, R, sa, e.s0));
+    refuse(fn::qsa::select_lanes(U_MAX + 1, R, sa, e.s0));
     refuse(fn::qsa::select_lanes(2, R, sa, e.s0, 12));  // a D outside 4, 8, 16
     refuse(fn::qsa::select_lanes(2, 1, sa, e.s0));      // FMS13: rows outside 2 .. 5
     refuse(fn::qsa::select_lanes(2, R + 1, sa, e.s0));
@@ -560,7 +568,7 @@ bool rejects(env & e) {
     refuse(fn::xchg::send_select_lanes(1, R, off0, body0, slot, e.s0));
     refuse(fn::xchg::send_select_lanes(2, R + 1, off0, body0, slot, e.s0));
     ok = ok && cuda_ok(cudaSetDevice(e.dev1), "cudaSetDevice");
-    refuse(fn::xchg::recv_select_lanes(5, R, slot, off1, body1, err, e.s1));
+    refuse(fn::xchg::recv_select_lanes(U_MAX + 1, R, slot, off1, body1, err, e.s1));
     uint32_t * err_b[U_MAX] = {err[0], nullptr, err[2], err[3]};
     refuse(fn::xchg::recv_select_lanes(2, R, slot, off1, body1, err_b, e.s1));
     refuse(fn::qsa::attn::attend_lanes(1, R, aa, e.s1));
@@ -629,11 +637,18 @@ int fnfl_qsaj_test(int dev0, int dev1) {
         // smaller capacity, so the deepest lane sizes the grid), BF16 with the D sweep, KV8 at grid_lanes' D; then a
         // lane at a refused depth (cells - 4)
         const case_cfg cases[] = {
-            {"2K bf16", {4096, 4096, 4096, 3072}, {2047, 2040, 2100, 2300}, false, true},
-            {"64K bf16", {69632, 69632, 66560, 69632}, {65531, 64000, 66000, 60001}, false, true},
-            {"2K q8", {4096, 4096, 4096, 3072}, {2047, 2040, 2100, 2300}, true, false},
-            {"64K q8", {69632, 69632, 66560, 69632}, {65531, 64000, 66000, 60001}, true, false},
-            {"refused", {4096, 4096, 4096, 4096}, {2100, 4092, 2051, 2049}, false, false},
+            // F16P2: lanes 4 .. 7 (U = 5 .. 8) at other depths and capacities (lane 6 of the 2K cases below 512
+            // blocks too)
+            {"2K bf16", {4096, 4096, 4096, 3072, 4096, 3072, 4096, 4096},
+             {2047, 2040, 2100, 2300, 2001, 3000, 511, 2222}, false, true},
+            {"64K bf16", {69632, 69632, 66560, 69632, 69632, 66560, 69632, 69632},
+             {65531, 64000, 66000, 60001, 62000, 66500, 50000, 65000}, false, true},
+            {"2K q8", {4096, 4096, 4096, 3072, 4096, 3072, 4096, 4096},
+             {2047, 2040, 2100, 2300, 2001, 3000, 511, 2222}, true, false},
+            {"64K q8", {69632, 69632, 66560, 69632, 69632, 66560, 69632, 69632},
+             {65531, 64000, 66000, 60001, 62000, 66500, 50000, 65000}, true, false},
+            {"refused", {4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096},
+             {2100, 4092, 2051, 2049, 2060, 2070, 2080, 2090}, false, false},
         };
         // FMS13: every case at R = 2 .. 5 rows a lane; the rejects on the 2K BF16 lanes at R = 5
         for (int32_t rr = 2; rr <= R && ok; ++rr) {

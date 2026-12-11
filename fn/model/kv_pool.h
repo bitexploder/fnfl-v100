@@ -92,6 +92,13 @@ class kv_pool {
     const kv_pages & pages() const { return pages_; }
     int32_t page_cells() const { return page_cells_; }
     int64_t page_bytes(int32_t card) const { return page_bytes_[card]; }
+    int64_t fixed_bytes(int32_t card) const {
+        int64_t n = 0;
+        for (const pclass & c : cls_) {
+            n += c.tail[card];
+        }
+        return n;
+    }
     int64_t granularity(int32_t card) const { return gran_[card]; }
     // the startup ledger's lines: page geometry, physical and virtual bytes a card, the fixed tails
     std::vector<std::string> ledger() const;

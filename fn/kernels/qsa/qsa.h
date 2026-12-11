@@ -77,11 +77,17 @@ constexpr int32_t n_idx_head = 4;   // index query heads a row
 constexpr int32_t ratio = 4;        // cells a block (compress ratio of the QSA layers)
 constexpr int32_t top_blocks = 512; // indexer_top_k / ratio
 constexpr int32_t n_tail = ratio - 1;
+constexpr int32_t key_ring_cells = 16; // KVM1: raw BF16 index key ring (max decode/verify span 3 + 5 = 8 < 16)
+constexpr int32_t key_ring_mask  = key_ring_cells - 1;
+constexpr int64_t key_ring_bytes = int64_t(key_ring_cells) * head_dim * 2;
 constexpr int32_t max_rows = 5; // SP2: the five-row verification pass
 constexpr int32_t max_cells = 262144;
 constexpr int32_t max_blocks = max_cells / ratio;
 constexpr int32_t tile_blocks = 32;            // blocks a tile: one warp, one lane a block
 constexpr int32_t n_chunk = head_dim * 4 / 16; // 16-byte chunks of a summary (F32)
+constexpr int32_t n_chunk_f16 = head_dim / 8;  // KVM1: 16 chunks of 8 FP16s a block
+constexpr int32_t tile_u4_f16 = n_chunk_f16 * tile_blocks; // 512 uint4s = 8,192 B/tile/layer
+constexpr int32_t tile_bytes_f16 = tile_u4_f16 * 16;       // 8,192 bytes per FP16 summary tile
 constexpr int32_t n_rot = 64;                  // rope.dimension_count; the rest of a row passes through
 constexpr float rope_freq_base = 10000000.0f;
 
@@ -100,7 +106,8 @@ constexpr int32_t max_row_words = 2 + top_blocks + n_tail; // the longest row bo
 int32_t row_words(int32_t q);                              // the body of the row at position q: 2 + K + tail words
 int32_t body_offset(int32_t depth, int32_t t);             // row t's byte offset (t = B: the total bytes)
 int32_t body_words(int32_t depth, int32_t rows);           // the whole body, at most max_rows * max_row_words
-size_t summary_bytes(int32_t n_blocks);                    // whole tiles
+size_t summary_bytes(int32_t n_blocks);                    // whole tiles (F32, single layer)
+size_t summary_bytes_f16(int32_t n_blocks, int32_t stride = 1); // KVM1: whole tiles (FP16, tile-interleaved stride)
 
 // Which blocks hold a valid summary: blocks 0 .. n_valid - 1. A rollback marks blocks from first on stale; the runtime
 // then recomputes them with summary_update before they are scored again.
@@ -113,44 +120,54 @@ bool mark_updated(summary_index & idx, int32_t first, int32_t count);
 
 // Pools blocks first .. first + count - 1 (each complete: its 4 cells' keys written) into summaries. One warp a block.
 struct update_args {
-    const uint16_t * keys; // BF16 [cell][128]
-    const float * k_norm;  // [128] index_k_norm
-    float * summaries;     // tiled F32
-    int32_t first;
-    int32_t count; // 1 .. max_blocks
-    rope_params rope;
+    const uint16_t * keys = nullptr;    // KVM1: BF16 16-cell key ring [16][128], indexed by (cell & key_ring_mask)
+    const float *    k_norm = nullptr;  // [128] index_k_norm
+    float *          summaries = nullptr;  // tiled F32
+    int32_t          first = 0;
+    int32_t          count = 0;  // 1 .. max_blocks
+    rope_params      rope = {};
     // MUP1 piece 5: the slot's rotary position offset; block b's summary is roped at position 4b + rope_off (text: 0)
-    int32_t rope_off = 0;
+    int32_t          rope_off = 0;
     // VIS1 Stage B: optional device [count][4], block first + i's first row's rope planes (fn/runtime/image_rows.h):
     // its summary is roped at them (each rotation pair its IMROPE plane, fn/kernels/qsa/imrope.cuh) instead of at
     // 4b + rope_off; text planes are that position in every plane, so text's bits are unchanged (null: text)
-    const int32_t * planes = nullptr;
+    const int32_t *  planes = nullptr;
+    // KVM1 (prompt path): optional F32 [n_new][128] new keys at cells [new_first, new_first + n_new); cells in this
+    // range are read directly via bf16_rn(ik) and leading cells < new_first come from the 16-cell ring
+    const float *    ik        = nullptr;
+    int32_t          new_first = 0;
+    int32_t          n_new     = 0;
+    // KVM1: when ik is null, true if keys is a 16-cell ring (false: linear test buffer of >= (first+count)*4 cells)
+    bool             key_ring   = false;
+    // KVM1 (Stage 2B): tile-interleaved FP16 summaries (summaries points to base + ordinal * tile_bytes_f16)
+    bool             f16        = false;
+    int32_t          f16_stride = 0;
 };
 bool summary_update(const update_args & a, void * stream);
 
 // The round form (QA2's raw index-key write with the pooling, TG1: the depth from the round descriptor, FC-RD1): one
-// launch, every round. One warp a new cell stores bf16(ik) (round to nearest even) at its cell; each block the round's
-// rows complete (blocks depth / 4 .. (depth + rows) / 4 - 1: none or one for rows <= 4, up to two at SP2's 5) is
-// pooled by one warp, which takes a new cell's key from ik rounded the same way, never from the cache, so the pooled
-// summaries stay bitwise what the cache path computes. The depth is read on the device, so one captured launch serves
-// every depth; a depth outside 0 .. max_cells - rows writes nothing (the runtime refuses such a round before launch,
-// FC-RD1). Its grid is sized for the most warps any depth needs (the blocks pooled and rows cells written).
+// launch, every round. One warp a new cell stores bf16(ik) (round to nearest even) into the 16-cell ring at
+// (cell & key_ring_mask); each block the round's rows complete (blocks depth / 4 .. (depth + rows) / 4 - 1: none or
+// one for rows <= 4, up to two at SP2's 5) is pooled by one warp, which takes a new cell's key from ik rounded the
+// same way, never from the ring, so the pooled summaries stay bitwise what the cache path computes. The depth is read
+// on the device, so one captured launch serves every depth; a depth outside 0 .. max_cells - rows writes nothing (the
+// runtime refuses such a round before launch, FC-RD1). Its grid is sized for the most warps any depth needs (the
+// blocks pooled and rows cells written).
 struct round_update_args {
-    uint16_t * keys = nullptr;      // BF16 [cell][128], the raw key cache (read and written)
+    uint16_t * keys = nullptr;      // KVM1: BF16 16-cell ring [16][128] (read and written at cell & key_ring_mask)
     const float * k_norm = nullptr; // [128] index_k_norm
     float * summaries = nullptr;    // tiled F32
     rope_params rope = {};
     const float * ik = nullptr;      // F32 [rows][128], the index key projection of the new cells
     const int32_t * depth = nullptr; // device: cells before the rows (FC-RD1's N_before)
     int32_t rows = 0;                // 1 .. max_rows
-    int32_t max_cells = 0;           // host: the key cache's cells (the slot's capacity); depth + rows beyond it writes
-                                     // nothing
-    // ME6 (the host-backed tier's graphs, fn/model/kv_tier.h): optional device word w; when set, cell c is read and
-    // written at keys + (c - *w) * 128, *w read on the device (null: the resident form)
-    const int64_t * shift = nullptr;
+    int32_t max_cells = 0;           // host: the slot's capacity; depth + rows beyond it writes nothing
     // MUP1 piece 5: optional device word (the round descriptor's pos_off), read on the device: the slot's rotary
     // position offset, block b roped at 4b + *rope_off (null: 0)
-    const int32_t * rope_off = nullptr;
+    const int32_t * rope_off   = nullptr;
+    // KVM1 (Stage 2B): tile-interleaved FP16 summaries
+    bool            f16        = false;
+    int32_t         f16_stride = 0;
 };
 bool summary_update(const round_update_args & a, void * stream);
 // FMS2 (build item 2, the joint catch-up): the round form of lanes 2 .. 4 in one launch, lane u on a[u] with *rows[u]
@@ -192,7 +209,10 @@ struct select_args {
     int32_t q_ahead = 0;
     // MUP1 piece 5: optional device word (the round descriptor's pos_off): row t's query is roped at depth + t +
     // q_ahead + *rope_off (null: 0); the visible blocks and tail stay on cells
-    const int32_t * rope_off = nullptr;
+    const int32_t * rope_off   = nullptr;
+    // KVM1 (Stage 2B): tile-interleaved FP16 summaries
+    bool            f16        = false;
+    int32_t         f16_stride = 0;
 };
 // Both launches are always enqueued, so one captured pair serves every depth: launch 1 (score) returns at once when no
 // row sees more than 512 whole blocks, and its grid is sized for max_cells (a CTA past the depth's tiles exits). A
@@ -220,7 +240,7 @@ score_grid grid_of(int32_t rows, int32_t depth);
 //           warp is the same arithmetic wherever it runs), so each lane's keys are its select()'s bitwise.
 //   select: blockIdx.y the lane, one CTA a row, select()'s.
 // test_depth: 0, grid_lanes' D; 4, 8 or 16 forces it (qsaj-test). False, with nothing enqueued, for an argument
-// outside select()'s contract in any lane, lanes outside 2 .. 4 or rows outside 2 .. max_rows.
+// outside select()'s contract in any lane, lanes outside 2 .. 8 or rows outside 2 .. max_rows.
 bool       select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * stream, int32_t test_depth = 0);
 // the score grid of select_lanes at a depth (the deepest lane's max_cells - rows): tiles and ctas are a lane's
 score_grid grid_lanes(int32_t rows, int32_t depth, int32_t lanes, int32_t test_depth = 0);

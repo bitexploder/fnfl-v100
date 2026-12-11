@@ -36,6 +36,31 @@ struct fnfl_config {
     // once loaded; it expires when the engineer decides lazy residency keeps the warm as its only path
     bool        ple_warm = true;
     int32_t spec_d = 2;       // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
+    // J10-T5b (--fnfl-cascade-ngram 0..4, 0 off; --fnfl-cascade-cap): the cascade lookup draft after the MTP
+    // chain (fn/runtime/cascade_ngram.h). Off is the behaviour without the switch exactly.
+    int32_t cascade_ngram = 0;
+    int32_t cascade_cap   = 150000;
+    // J10-C (--fnfl-cascade-mode off|append|substitute; default append = the T5b/w203 line; --fnfl-cascade-lead
+    // 1..8 default 2, --fnfl-cascade-min-order 1..4 default 2): how a found candidate joins the step. 2
+    // substitute: the gated candidate REPLACES the chain's last draft slot (s.d unchanged, zero extra row).
+    // J14 (--fnfl-cascade-mode chain = 3, --fnfl-cascade-chain 1..4 default 3): 3 chain: the step's WHOLE draft
+    // prefix is built from gated ngram lookups host-side, zero MTP draft passes (fn/runtime/cascade_chain.h).
+    int32_t cascade_mode      = 1;
+    int32_t cascade_chain     = 3;
+    // J17 (--fnfl-cascade-chain-min-gen 0..(no upper bound), default 0): the band gate on chain drafting - a step
+    // may draft through the chain only once its completion has already generated >= this many tokens (0: the gate
+    // is open everywhere, today's behavior; fn/runtime/cascade_chain.h::cascade_chain_gate_open)
+    int32_t cascade_chain_min_gen = 0;
+    int32_t cascade_lead      = 2;
+    int32_t cascade_min_order = 2;
+    // J12 (--fnfl-adaptive-d 0|1, --fnfl-adaptive-window, --fnfl-adaptive-cooldown, --fnfl-adaptive-margin,
+    // --fnfl-cascade-adaptive): the adaptive spec_d controller + gate coupling (fn/runtime/adaptive_depth.h).
+    // Defaults 0/false: the behaviour without the switches exactly.
+    bool     adaptive_d        = false;
+    int32_t  adaptive_window   = 64;
+    int32_t  adaptive_cooldown = 64;
+    int32_t  adaptive_margin   = 50;
+    bool     cascade_adaptive  = false;
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
     // SP2's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it
@@ -66,6 +91,10 @@ struct fnfl_config {
     // resident TP on two cards only; with more than one slot the KV pool is then n_ctx cells (each slot's context
     // stays at most the training context)
     std::string kv_format;
+    // KVM1 Stage 2A (--fnfl-draft-kv-format auto|f16|q8; empty/auto: q8 when target KV is q8, else f16)
+    std::string draft_kv_format;
+    // KVM1 Stage 2B (--fnfl-index-format f32|f16; empty: f32)
+    std::string index_format;
     // TTTS1 (--fnfl-split-layer K, 2 .. 47; 0: one box): the split across two boxes, resident TP on each. This server
     // is the leader, the front (layers 0 .. K - 1, the embeddings), connecting to its follower, `fnfl-drive stage`
     // (the back: layers K .. 47, the head and the draft), at split_addr:split_port (--fnfl-split-addr IP,
@@ -80,7 +109,36 @@ struct fnfl_config {
     // load). Its classes are reserved on the box that embeds (the split's front: in the unused other-reader arena);
     // the split's follower then runs with --image-planes (X-HELLO's settings carry it). Empty: text only
     std::string                                      mmproj;
+    // VIS1B (Route B, --fnfl-mmproj-host): the projector host-resident. The load pins the shares in the
+    // "vision host weights (VIS1B)" class (865.1 MiB across the two cards), the engine converts once at boot and
+    // keeps 0 weight or scratch MiB resident; vision_service borrows the arena and scratch when a chunk carries a
+    // new image (its cudaMemGetInfo gate refuses the image when the card cannot give them) and returns them when
+    // the image queue drains. Whole box with --mmproj only. --fnfl-mmproj-host-chunk N: the borrowed scratch's
+    // encoder chunk (0: 1024; the margin lever: 274.0 / 247.0 / 233.5 MiB a card at 2048 / 1024 / 512)
+    bool                                             mmproj_host       = false;
+    int32_t                                          mmproj_host_chunk = 0;
+    // --fnfl-mmproj-host-stream: the per-image borrow stages the share instead of uploading it whole: borrow()
+    // cudaMallocs plan_stages' rotating stage arena (42.7 / 63.1 MiB a card), advance() runs one block per slice
+    // and stream_stage() H2D's that block's bytes (stage 0 the patch embedding too, card 1's last stage the
+    // merger) just before the block's kernels; the gate need becomes scratch + one stage + slack
+    bool                                             mmproj_host_stream = false;
+    // F16P3 (s1, --fnfl-state-cache; default off): the RAM state cache (fn/runtime/state_cache.h): a slot's state kept
+    // in host memory when the KV pool reclaims the slot or a divergence overwrites it, adopted by a later prompt that
+    // extends it; capped at state_cache_mib (the server's --cache-ram; -1: the host budget alone; 0: off)
+    bool                                             state_cache        = false;
+    int32_t                                          state_cache_mib    = -1;
 };
+
+// VIS1B: the knob as the engine's code sees it (new code lives behind it; off means today's path unchanged).
+// Only ever true with a projector on a whole box (fnfl_load refuses the combinations)
+inline bool fnfl_mmproj_host(const fnfl_config & config) {
+    return config.mmproj_host && !config.mmproj.empty();
+}
+
+// VIS1B stream: the staged borrow, only ever on the host route (fnfl_load refuses it without --fnfl-mmproj-host)
+inline bool fnfl_mmproj_host_stream(const fnfl_config & config) {
+    return fnfl_mmproj_host(config) && config.mmproj_host_stream;
+}
 
 // KV8 Amendment 1 (operator, 2026-10-22: q8 the serving default): the target KV's format from c alone (its kv_format
 // and its --fnfl-single-card, --fnfl-cached-tp and --fnfl-kv-host settings), no model or device touched. Not given: q8
@@ -92,6 +150,14 @@ struct fnfl_kv_choice {
     std::string line;
 };
 bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & err);
+// KVM1 Stage 2A: resolve draft KV format (auto|f16|q8); q8 refused on single-card, cached-tp, kv-host
+bool fnfl_draft_kv_format(const fnfl_config & c, bool target_q8, fnfl_kv_choice & out, std::string & err);
+// KVM1 Stage 2B: resolve index summary format (f32|f16); supported on resident TP, split, and MEKV
+struct fnfl_index_choice {
+    bool f16 = false;
+    std::string line;
+};
+bool fnfl_index_format(const fnfl_config & c, fnfl_index_choice & out, std::string & err);
 
 // ME3: the settings fnfl_load takes from c (c.settings, then the scope check: a cache setting needs
 // --fnfl-single-card or --fnfl-cached-tp, a K/V one --fnfl-kv-host); text: their read-back (startup's lines) and
@@ -115,7 +181,7 @@ struct fnfl_load_params {
     float temperature = 1.0f;
     int32_t top_k = 20;
     float top_p = 0.95f;
-    float min_p = 0.05f;
+    float min_p = 0.0f;
 };
 
 // a request's sampling and token budget (SV1), set before its prefill
@@ -124,7 +190,7 @@ struct fnfl_sampling {
     float temperature = 1.0f;
     int32_t top_k = 20;
     float top_p = 0.95f;
-    float min_p = 0.05f;
+    float min_p = 0.0f;
     int32_t max_tokens = -1; // the request's n_predict; -1: unlimited, which becomes the context room
     int32_t n_ctx = 0;       // the shell's slot context (the room is n_ctx less the tokens the slot holds)
     bool ignore_eos = false; // VBENCH: end only at the budget; an end-of-generation token is returned (vLLM's)
@@ -172,7 +238,11 @@ struct fnfl_model_meta {
 };
 
 // one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation
-// token)
+// token). J11-M (draft telemetry): d/a: the step's draft proposals and how many were accepted (a speculative step;
+// 0: a one-token step, or a path that carries no draft record yet - the split's pipe). J14 (chain census):
+// chain/chain_committed: a chain step's links k and its committed links (0 otherwise, like d/a on a lone step).
+// J17 (band gate): chain_gated: 1 when the step was chain-eligible and refused by --fnfl-cascade-chain-min-gen
+// (0 otherwise, off-invariance by construction)
 struct fnfl_step_result {
     int32_t tokens[5] = {};
     int32_t n_tokens = 0;
@@ -183,7 +253,11 @@ struct fnfl_step_result {
     int32_t think_add[5] = {};
     uint32_t think_forced = 0;
     // IFR1 R3: the reasoning tokens tokens[i] added past the budget to finish a UTF-8 character (not counted in it)
-    int32_t think_extra[5] = {};
+    int32_t think_extra[5] = {};    int32_t d = 0;
+    int32_t a = 0;
+    int32_t chain = 0;
+    int32_t chain_committed = 0;
+    int32_t chain_gated = 0;
 };
 
 // IFR1 R3: a token's entry in fnfl_sampling::think_utf8 from its bytes (as the shell renders it); 0 for whole UTF-8
@@ -326,8 +400,8 @@ struct fnfl_pool_report {
     bool on = false;
     int32_t pages = 0, page_cells = 0, free_pages = 0, reclaims = 0;
     int64_t capacity_cells = 0;
-    int32_t mapped[8]      = {};  // TTTS1: up to eight slots on the split
-    bool    busy[8]        = {};
+    int32_t mapped[16]     = {};  // TTTS1/F16P2: up to 16 slots on the split
+    bool    busy[16]       = {};
 };
 
 // a slot's read prepared: the input owned, the reuse decided and executed (a pure extension, the slot's latest
@@ -417,7 +491,7 @@ struct fnfl_image_limits {
     int64_t max_bytes   = 20000000;
     int64_t max_decoded = 50000000;
     int32_t max_side    = 46000;
-    int32_t max_images  = 8;
+    int32_t max_images  = 16;
 };
 
 struct fnfl_image_info {
@@ -465,3 +539,22 @@ int32_t     fnfl_read_begin_images(fnfl_engine *             engine,
                                    const fnfl_prompt_image * images,
                                    int32_t                   n_images,
                                    int32_t *                 n_processed = nullptr);
+
+// F16P3 (s1): a slot's state as one blob (fn/runtime/state_blob.h): an idle slot whose state is in place, holding no
+// images, on resident TP (no split). bytes: the blob's size now, -1 with the reason in err. dump fills exactly that
+// many bytes. adopt replaces an idle slot's state with the blob's; pfx (at least the blob's n tokens) is checked
+// against the blob's key before the slot is touched, and the slot then holds those n tokens (fnfl_slot_held), so the
+// next read with n_reuse up to n restores from the blob
+int64_t     fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err);
+fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err);
+fnfl_status fnfl_state_adopt(fnfl_engine *   engine,
+                             int32_t         slot,
+                             const void *    src,
+                             int64_t         bytes,
+                             const int32_t * pfx,
+                             int64_t         n_pfx,
+                             std::string &   err);
+// F16P3 (s1, --fnfl-state-cache): before a read, the cache's deepest state that extends what the slot holds of the
+// prompt's first n_max tokens adopted. Its rows (the slot then holds tokens[0, rows)); 0 when none or the cache is off;
+// -1 when an adopt failed (the slot then holds nothing and reads from token 0)
+int64_t     fnfl_state_cache_adopt(fnfl_engine * engine, int32_t slot, const int32_t * tokens, int64_t n_max);

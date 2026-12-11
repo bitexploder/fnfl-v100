@@ -1,10 +1,11 @@
 #pragma once
 
-// FMU2: the joint verify round (FMU1 ticket section 6, stage 2) on resident TP: 2..4 slots' verify rounds at five rows
-// each (d = 4) run as lanes of one graph a card (fn/model/pass.h pass_joint_enqueue), every dense product once for
-// all lanes (fn::dense::product_joint), each lane's other pieces its slot's on its own ring (fn::xchg::joint_rings).
-// Each member keeps its own round: its descriptor, start flag, completion record, versions and FC-RD2 recovery
-// (target::joint_verify_begin, joint_release, joint_verify_end), so every lane's tokens are its lone round's (I3).
+// FMU2: the joint verify round (FMU1 ticket section 6, stage 2) on resident TP: 2..8 slots' (F16P2) verify rounds at
+// five rows each (d = 4) run as lanes of one graph a card (fn/model/pass.h pass_joint_enqueue), every dense product
+// once for all lanes (fn::dense::product_joint), each lane's other pieces its slot's on its own ring
+// (fn::xchg::joint_rings). Each member keeps its own round: its descriptor, start flag, completion record, versions and
+// FC-RD2 recovery (target::joint_verify_begin, joint_release, joint_verify_end), so every lane's tokens are its lone
+// round's (I3).
 //
 // Graphs: one pair a membership (the members' slots in lane order, each slot's decision variant and expert map),
 // captured at the membership's first round and kept in a small cache (least recently used out), since a captured
@@ -23,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fn::runtime {
@@ -52,6 +54,10 @@ class joint_frame {
     bool x16() const { return x16_; }
     bool router_tc() const { return router_tc_; }
     bool dense_f16() const { return dense_f16_; }
+    // F16P2: the most members of a verify or forced round: 8 with dense_f16 on; 4 off (5 .. 8 lanes of quantized
+    // matrices run only the FP16 step, fn/kernels/dense/dense.h)
+    static constexpr int32_t int_members = 4;
+    int32_t max_members() const { return dense_f16_ ? fn::xchg::max_lanes : int_members; }
 
     bool q8() const { return q8_; }  // TTTS6: the dense sites on the Q8_0 instances (model::dense_q8_of)
 
@@ -116,6 +122,9 @@ class joint_frame {
     bool draft(target * const t[], int32_t n, int32_t d, round_result r[], bool ok[], std::string why[],
                std::string & err);
     static bool draft_fits(target * const t[], int32_t n);
+    // F16P2: n members (2 .. 8) as the joint draft step's and catch-up's groups (first member, count), each at most
+    // model::draft_joint_lanes: one group up to it, else two of ceil and floor of n / 2
+    static std::vector<std::pair<int32_t, int32_t>> draft_groups(int32_t n);
     int32_t draft_captures() const { return draft_captures_; }
     int64_t draft_rounds() const { return draft_rounds_; }
 

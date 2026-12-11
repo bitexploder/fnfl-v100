@@ -161,8 +161,10 @@ bool pair_runner::reset(std::string & err) {
                      clear("convolution histories", L + " GDN");
             } else {
                 ok = clear("target KV (K0)", L + " K") && clear("target KV (K0)", L + " V") &&
+                     clear("target KV (K0)", "KV scales") &&
                      clear("target KV (K0)", "K scales") && clear("target KV (K0)", "V scales") && // KV8 (q8 only)
-                     clear("target index keys and summaries", L + " keys") &&
+                     clear("index key rings", L + " key ring") &&
+                     clear("target index keys and summaries", "index summaries (f16)") &&
                      clear("target index keys and summaries", L + " summaries");
             }
             (void)s;
@@ -252,7 +254,7 @@ bool pair_runner::fill_synthetic(int32_t depth, uint64_t seed, std::string & err
                          : put16(st.k_cache, size_t(depth) * 256, 1.0f) && put16(st.v_cache, size_t(depth) * 256, 1.0f);
                 if (ok && c == w.index_owner) {
                     const int32_t nb = fn::qsa::blocks_complete(depth);
-                    ok = put16(st.idx_keys, size_t(depth) * fn::qsa::head_dim, 1.0f) &&
+                    ok = put16(st.idx_keys, size_t(fn::qsa::key_ring_cells) * fn::qsa::head_dim, 1.0f) &&
                          put32(st.idx_summaries, fn::qsa::summary_bytes(nb) / 4, 1.0f);
                 }
             }

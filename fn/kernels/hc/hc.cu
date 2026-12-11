@@ -1048,7 +1048,7 @@ __global__ void __launch_bounds__(n_thread, 1) hc_up2_kernel(const typename up2_
 // FMS2 (build item 2, the joint catch-up): the draft's Q8_0 sublayer of up to four lanes in one launch, block
 // (g, u) the lone launch's block g on lane u's arguments: the same body, so each lane's outputs are bitwise its lone
 // launch's at B. gridDim.x stays n_block, so the lone order masks (mz) hold.
-constexpr int32_t max_lanes = 4;
+constexpr int32_t max_lanes = fn::xchg::max_lanes;  // F16P2: 8 (4 before)
 
 struct down2_q8_lanes_args {
     down2_q8_args a[max_lanes];
@@ -3103,7 +3103,7 @@ bool head_sub(int32_t rows, int32_t mode, const sub_args & a, void * stream) {
 // FMU2: every lane valid as sub's (head_sub's) at rows (FMS13: 2 .. max_rows), one card, distinct X-HC and X-HMIX
 // slots (each lane its own ring), and no lane's reset a slot another lane writes
 bool sub_joint_ok(int32_t lanes, int32_t rows, int32_t mode, const sub_args * a, const void * stream, bool head) {
-    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > max_rows) {
+    if (a == nullptr || lanes < 2 || lanes > sub_joint_max_lanes || rows < 2 || rows > max_rows) {
         return false;
     }
     for (int32_t k = 0; k < lanes; ++k) {
@@ -3199,7 +3199,7 @@ bool sub_joint_q8(int32_t          lanes,
                   const uint8_t *  w_down,
                   const uint8_t *  w_up,
                   void *           stream) {
-    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes) {
+    if (a == nullptr || lanes < 2 || lanes > sub_joint_max_lanes) {
         return false;
     }
     // every lane's weights the Q8_0 pair, so sub_joint_ok checks them as sub's (aligned, one set) and the launch's

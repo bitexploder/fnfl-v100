@@ -143,7 +143,7 @@ struct options {
     float temp = 0.8f;
     int32_t top_k = 20;
     float top_p = 0.95f;
-    float min_p = 0.05f;
+    float min_p = 0.0f;
     int32_t penalty_last_n = 64; // -1: the context (n_ctx); 0: off
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;

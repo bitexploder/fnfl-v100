@@ -365,14 +365,21 @@ int64_t rings_card_bytes();
 
 // ---- FMU2: the joint round's exchange memory ----
 //
-// A joint round (fn/model/layer.h joint_lanes) runs 2..4 slots' rounds of max_rows rows each as lanes on one stream a
-// card. Every per-lane piece (HC, the bodies' per-slot kernels, PLE, the head, the decision) uses its lane's ring, a
-// complete rings in the lone format with the lone protocol and slot rules, so lanes never share a slot; the joint dense
-// products read every lane's X-HMIX slot at a fixed stride (lane_floats). The destination-half exchanges after the
-// joint products (X-A, X-F) run once over all lanes' rows on the joint slots (n_slot each, joint_rows rows, the R2
-// protocol and slot rule unchanged). Error words: one a lane ring (its pieces') and the joint word (X-A, X-F); a joint
-// round's commit on every lane checks its lane's word and the joint word, so a joint error fails every lane's round.
-constexpr int32_t max_lanes = 4;
+// A joint round (fn/model/layer.h joint_lanes) runs 2..8 slots' rounds (F16P2; 4 before) of max_rows rows each as lanes
+// on one stream a card. Every per-lane piece (HC, the bodies' per-slot kernels, PLE, the head, the decision) uses its
+// lane's ring, a complete rings in the lone format with the lone protocol and slot rules, so lanes never share a slot;
+// the joint dense products read every lane's X-HMIX slot at a fixed stride (lane_floats). The destination-half
+// exchanges after the joint products (X-A, X-F) run once over all lanes' rows on the joint slots (n_slot each,
+// joint_rows rows, the R2 protocol and slot rule unchanged). Error words: one a lane ring (its pieces') and the joint
+// word (X-A, X-F); a joint round's commit on every lane checks its lane's word and the joint word, so a joint error
+// fails every lane's round.
+constexpr int32_t max_lanes = 8;
+// F16P2b part 3: the lane-array size of a lanes kernel's arguments at `lanes` lanes: 4 up to 4 lanes (F16P1's
+// parameter bytes, so 1u .. 4u pay nothing for 5 .. 8), else max_lanes
+constexpr int32_t narrow_lanes = 4;
+constexpr int32_t lanes_cap(int32_t lanes) {
+    return lanes <= narrow_lanes ? narrow_lanes : max_lanes;
+}
 constexpr int32_t joint_rows = max_lanes * max_rows;
 
 class joint_rings {

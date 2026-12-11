@@ -1109,6 +1109,7 @@ bool read_q8_cards(const files & f, q8_card (&c)[2]) {
 // each lane bitwise its lone Q8_0 products; the prompt products (dense::pd_bf16, card 1's rows as the replica) at
 // several row counts, bitwise
 bool embed_q8_cases(int dev, const files & f);
+bool same_bits(const float * a, const float * b, size_t n);
 
 int ple_q8_test(int dev, const char * model) {
     printf("ple-test q8: device %d, model %s\n", dev, model);
@@ -1268,6 +1269,99 @@ int ple_q8_test(int dev, const char * model) {
         "replica): Q8_0 against the rows widened to F32: %lld of %lld differ\n",
         static_cast<long long>(pr_bad), static_cast<long long>(pr_cases));
     pass                    = pass && pr_cases == 10 && pr_bad == 0;
+    // PF1: the tensor-core route (pd_ple_tc) on the Q8_0 rows and on the same values rounded to BF16, key and value
+    // together, against pd_bf16's exact F32 products of the same rows (the dense family's loose bug-check bound, 1e-2
+    // of a row's largest output); and the smallest workspace (256-column blocks) bitwise the one-block run
+    {
+        dmem kb[2], vb[2], tw;
+        for (int32_t r = 0; r < 2 && ok; ++r) {
+            std::vector<uint16_t> k16(qc[r].key_f.size()), v16(qc[r].value_f.size());
+            for (size_t i = 0; i < k16.size(); ++i) {
+                k16[i] = fn::quant::f32_to_bf16(qc[r].key_f[i]);
+            }
+            for (size_t i = 0; i < v16.size(); ++i) {
+                v16[i] = fn::quant::f32_to_bf16(qc[r].value_f[i]);
+            }
+            ok = kb[r].alloc(k16.size() * 2, "key bf16") && vb[r].alloc(v16.size() * 2, "value bf16") &&
+                 ok_cuda(cudaMemcpy(kb[r].p, k16.data(), k16.size() * 2, cudaMemcpyHostToDevice), "up") &&
+                 ok_cuda(cudaMemcpy(vb[r].p, v16.data(), v16.size() * 2, cudaMemcpyHostToDevice), "up");
+        }
+        const int64_t tw_bytes = fn::dense::pd_ple_tc_bytes(PR, 4 * D, D, D) + int64_t(4 * D) * (D * 2 + 4) + 4096;
+        ok = ok && tw.alloc(size_t(tw_bytes), "tc workspace");
+        int64_t tc_cases = 0, tc_bad = 0, blk_bad = 0;
+        double  worst    = 0.0;
+        dmem    vout_t, vout_f;
+        ok = ok && vout_t.alloc(size_t(PR) * D * 4, "value out") && vout_f.alloc(size_t(PR) * D * 4, "value out");
+        for (const int32_t n : { 1, 64, 100, PR }) {
+            for (int32_t q8 = 0; q8 < 2 && ok; ++q8) {
+                fn::dense::pb_args k;
+                k.period = D;
+                k.half   = F;
+                k.n      = 4 * D;
+                k.k      = D;
+                k.rows   = n;
+                k.x      = pe.as<float>();
+                k.ldx    = D;
+                k.ld_out = k.n;
+                k.q8     = q8 == 1;
+                k.w_lo   = (q8 ? kq[0] : kb[0]).as<uint16_t>();
+                k.w_hi   = (q8 ? kq[1] : kb[1]).as<uint16_t>();
+                fn::dense::pb_args v = k;
+                v.n                  = D;
+                v.ld_out             = D;
+                v.w_lo               = (q8 ? vq[0] : vb[0]).as<uint16_t>();
+                v.w_hi               = (q8 ? vq[1] : vb[1]).as<uint16_t>();
+                fn::dense::pb_args kr = k, vr = v;
+                kr.out = pout_f.as<float>();
+                vr.out = vout_f.as<float>();
+                k.out  = pout_q.as<float>();
+                v.out  = vout_t.as<float>();
+                std::vector<float> rk(size_t(n) * k.n), rv(size_t(n) * D), tk(rk.size()), tv(rv.size()), bk(rk.size()),
+                    bv(rv.size());
+                const auto get = [&](std::vector<float> & hk, std::vector<float> & hv, const dmem & dk,
+                                     const dmem & dv) {
+                    return ok_cuda(cudaStreamSynchronize(st), "sync") &&
+                           ok_cuda(cudaMemcpy(hk.data(), dk.p, hk.size() * 4, cudaMemcpyDeviceToHost), "out") &&
+                           ok_cuda(cudaMemcpy(hv.data(), dv.p, hv.size() * 4, cudaMemcpyDeviceToHost), "out");
+                };
+                ok = fn::dense::pd_bf16(kr, st) && fn::dense::pd_bf16(vr, st) && get(rk, rv, pout_f, vout_f) &&
+                     fn::dense::pd_ple_tc(k, v, tw.as<uint8_t>(), tw_bytes, st) && get(tk, tv, pout_q, vout_t) &&
+                     fn::dense::pd_ple_tc(k, v, tw.as<uint8_t>(), fn::dense::pd_ple_tc_bytes(n, k.n, D, D), st) &&
+                     get(bk, bv, pout_q, vout_t);
+                if (!ok) {
+                    break;
+                }
+                // the error a row: max |tc - f32| over max |f32|, both products
+                double w = 0.0;
+                for (int32_t r = 0; r < n; ++r) {
+                    for (int32_t which = 0; which < 2; ++which) {
+                        const std::vector<float> & ref = which == 0 ? rk : rv;
+                        const std::vector<float> & got = which == 0 ? tk : tv;
+                        const int32_t              nn  = which == 0 ? 4 * D : D;
+                        double                     m = 0.0, e = 0.0;
+                        for (int32_t c = 0; c < nn; ++c) {
+                            const size_t i = size_t(r) * nn + c;
+                            m              = std::max(m, std::fabs(double(ref[i])));
+                            e              = std::max(e, std::fabs(double(got[i]) - double(ref[i])));
+                        }
+                        w = std::max(w, m > 0.0 ? e / m : e);
+                    }
+                }
+                worst = std::max(worst, w);
+                tc_cases += 1;
+                tc_bad += w <= 1e-2 ? 0 : 1;
+                blk_bad += same_bits(tk.data(), bk.data(), tk.size()) && same_bits(tv.data(), bv.data(), tv.size()) ?
+                               0 :
+                               1;
+            }
+        }
+        printf(
+            "ple-test q8: prompt products on the tensor cores (pd_ple_tc, key and value at 1, 64, 100 and 300 rows, "
+            "Q8_0 and BF16 rows) against pd_bf16's F32 products: %lld of %lld beyond 1e-2 a row (worst %.3e); "
+            "256-column blocks bitwise one block: %lld differ\n",
+            static_cast<long long>(tc_bad), static_cast<long long>(tc_cases), worst, static_cast<long long>(blk_bad));
+        pass = pass && ok && tc_cases == 8 && tc_bad == 0 && blk_bad == 0;
+    }
     const int64_t f32_bytes = pl::kv_row_bytes(pl::kv_fmt::f32) * (CH + F),
                   q8_bytes  = pl::kv_row_bytes(pl::kv_fmt::q8_0) * (CH + F);
     printf("ple-test q8: a card's key and value: %lld bytes as Q8_0, %lld widened to F32\n",

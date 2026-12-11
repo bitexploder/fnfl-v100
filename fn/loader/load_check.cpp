@@ -122,7 +122,7 @@ bool reserve(model::model & m, const model::buffer_class & plan, account_row & r
         row.requested[c] = plan.requested(c);
         row.allocation[c] = plan.allocation(c);
         std::string err;
-        // BG3: a host class (the checkpoint books) in pinned host memory, as the run load places it
+        // BG3: a host class (vision staging, the host KV tier) in pinned host memory, as the run load places it
         const bool host = model::host_class(plan.name, m.single, m.kv_host);
         if (!(host ? out->buf[c].allocate_host(m.device[c], (size_t)row.allocation[c], err, false)
                    : out->buf[c].allocate(m.device[c], (size_t)row.allocation[c], err))) {
@@ -195,7 +195,7 @@ ex_ws carve_ex(uint8_t * p) {
 }
 
 bool ex1_fmt_of(const char * name, experts::fmt & f) {
-    for (int32_t i = 0; i <= (int32_t)experts::fmt::iq4_nl; ++i) {
+    for (int32_t i = 0; i <= (int32_t)experts::fmt::q5_1; ++i) {
         if (std::strcmp(experts::fmt_name((experts::fmt)i), name) == 0) {
             f = (experts::fmt)i;
             return true;
@@ -767,16 +767,22 @@ bool plan_stage(const std::string & model_path,
                 int32_t             slot_cells,
                 int32_t             pool_cells,
                 bool                kv_q8,
+                bool                draft_sparse,
+                bool                draft_kv_q8,
+                bool                idx_f16,
                 stage_plan &        p,
                 std::string &       err) {
     loader::load_params lp;
-    lp.model_path = model_path;
-    lp.draft_path = draft_path;
-    lp.n_slots    = n_slots;
-    lp.kv_q8      = kv_q8;
-    lp.win.lo     = front ? 0 : k;
-    lp.win.hi     = front ? k - 1 : n_layer - 1;
-    lp.win.head   = !front;
+    lp.model_path   = model_path;
+    lp.draft_path   = draft_path;
+    lp.n_slots      = n_slots;
+    lp.kv_q8        = kv_q8;
+    lp.draft_sparse = draft_sparse;
+    lp.draft_kv_q8  = draft_kv_q8;
+    lp.idx_f16      = idx_f16;
+    lp.win.lo       = front ? 0 : k;
+    lp.win.hi       = front ? k - 1 : n_layer - 1;
+    lp.win.head     = !front;
     model::model       m;
     loader::load_times lt;
     if (!loader::open_model(lp, m, lt, err)) {
@@ -787,28 +793,28 @@ bool plan_stage(const std::string & model_path,
     sp.ple_conv_kernel = m.ple_conv_kernel;
     sp.ple_ngram       = m.ple_ngram;
     sp.kv_q8           = kv_q8;
+    sp.draft_sparse    = draft_sparse;
+    sp.draft_kv_q8     = draft_kv_q8;
+    sp.idx_f16         = idx_f16;
     sp.win             = m.win;
     fn::loader::file_state_params(m, sp);  // TTTS3: the Q4 file's head and PLE state, as the run load's
     p                  = stage_plan();
     for (int32_t c = 0; c < 2; ++c) {
         p.weights[c] = m.weight_alloc[c];
-        p.pool[c]    = model::bytes_per_cell(c, kv_q8, m.win) * int64_t(pool_cells);
+        p.pool[c] =
+            model::bytes_per_cell(c, kv_q8, m.win, draft_sparse, draft_kv_q8, idx_f16) * int64_t(pool_cells);
     }
     sp.n_slots = n_slots; // BG3: a checkpoint book a slot
     for (const model::buffer_class & b : model::state_classes(sp)) {
         if (model::pooled_class(b.name) || model::host_class(b.name, false, false)) {
-            continue; // the pool's, at pool_cells; BG3: host memory (the checkpoint books), not a card's
+            continue; // the pool's, at pool_cells; BG3: host memory, not a card's
         }
         for (int32_t c = 0; c < 2; ++c) {
             (model::slot_class(b.name) ? p.slots[c] : p.engine[c]) +=
                 b.allocation(c) * (model::slot_class(b.name) ? n_slots : 1);
         }
     }
-    for (const model::buffer_class & b : n_slots > 1 ? model::lane_classes() : std::vector<model::buffer_class>()) {
-        for (int32_t c = 0; c < 2; ++c) {
-            p.lanes[c] += b.allocation(c);
-        }
-    }
+    // KVM1: split stages omit the unused other-reader lane (p.lanes remains 0)
     return true;
 }
 
@@ -833,14 +839,16 @@ int fnfl_split_plan(const fnfl_split_plan_args & a) {
         stage_plan     cal;
         const bool     have_cal = freem[0] >= 0 && !a.cal_model.empty();
         if (have_cal && !plan_stage(a.cal_model, a.cal_draft, a.cal_k, front, a.cal_slots, a.cal_slot_cells,
-                                    a.cal_pool_cells, a.cal_q8, cal, err)) {
+                                    a.cal_pool_cells, a.cal_q8, a.draft_sparse, a.cal_q8 && a.draft_kv_q8, a.idx_f16,
+                                    cal, err)) {
             fprintf(stderr, "split-plan: the calibration's plan: %s\n", err.c_str());
             return 1;
         }
         for (int32_t q8 = 0; q8 < 2; ++q8) {
+            const bool dkv_q8 = q8 != 0 && a.draft_kv_q8;
             stage_plan p;
-            if (!plan_stage(a.model_path, a.draft_path, a.k, front, a.slots, a.slot_cells, a.pool_cells, q8 != 0, p,
-                            err)) {
+            if (!plan_stage(a.model_path, a.draft_path, a.k, front, a.slots, a.slot_cells, a.pool_cells, q8 != 0,
+                            a.draft_sparse, dkv_q8, a.idx_f16, p, err)) {
                 fprintf(stderr, "split-plan: %s\n", err.c_str());
                 return 1;
             }
@@ -852,13 +860,12 @@ int fnfl_split_plan(const fnfl_split_plan_args & a) {
                 vp.weights[1]  = int64_t(vision::weight_bytes(vision::vision_split, vision::blocks, false, true));
                 vp.scratch     = int64_t(vision::plan_scratch(vision::max_patches).total);
                 vp.planes_only = !front;
-                vp.lanes       = front ? 1 : (a.slots > 1 ? 2 : 1);
+                vp.lanes       = 1;
                 if (!front) {
                     vp.weights[0] = vp.weights[1] = vp.scratch = 0;
                 }
                 for (const model::buffer_class & b : model::vision_classes(vp)) {
-                    const bool lent = front && a.slots > 1 && b.name == "vision work (VIS1)";
-                    for (int32_t c = 0; c < 2 && b.name != "vision staging (VIS1)" && !lent; ++c) {
+                    for (int32_t c = 0; c < 2 && b.name != "vision staging (VIS1)"; ++c) {
                         p.vision[c] += b.allocation(c);
                     }
                 }

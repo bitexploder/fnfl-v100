@@ -23,7 +23,7 @@ namespace {
 
 using tokens = std::vector<int32_t>;
 
-enum : int32_t { U = 0, A = 1, EOG = 2, Q1 = 3, Q2 = 4, Q3 = 5, Q9 = 6 };
+enum : int32_t { U = 0, A = 1, EOG = 2, Q1 = 3, Q2 = 4, Q3 = 5, Q9 = 6, IMG = 7 };
 
 const std::map<int32_t, std::string> vocab = {
     { U,   "<u>" },
@@ -45,6 +45,9 @@ const std::map<int32_t, std::string> vocab = {
     { 26,  "ba"  },
     { 27,  "z"   },
     { 28,  "qux" },
+    { IMG, "<img>" },
+    { 16,  "A"   },
+    { 17,  "I"   },
 };
 
 std::string text(const tokens & t) {
@@ -120,6 +123,82 @@ void check(const char *                       name,
     }
 }
 
+// issue #4: the conversation with images. Both re-rendered answers are longer than the generated ones (deltas -2 and
+// -1), and turn 2's image is the last cell before the second answer, where a shift stated in the slot's cells instead
+// of the prompt's would move it by both deltas.
+void expect(bool ok, const char * behavior) {
+    std::printf("%s %s\n", ok ? "PASS" : "FAIL", behavior);
+    n_fail += ok ? 0 : 1;
+}
+
+std::vector<int64_t> image_cells(const tokens & t) {
+    std::vector<int64_t> cells;
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (t[i] == IMG) {
+            cells.push_back(static_cast<int64_t>(i));
+        }
+    }
+    return cells;
+}
+
+void issue4_image_cells_follow_the_splice() {
+    const tokens img_p1     = { U, IMG, Q1, A };
+    const tokens img_a1_gen = { 10, 11 };          // "HAIK"
+    const tokens img_a1_ren = { 12, 16, 17, 14 };  // "H" "A" "I" "K": two tokens longer
+    const tokens img_u2     = { EOG, U, Q2, IMG };
+    const tokens img_a2_gen = { 21, 22 };      // "barbaz"
+    const tokens img_a2_ren = { 21, 26, 27 };  // "bar" "ba" "z": one token longer
+    const tokens img_u3     = { EOG, U, IMG, Q3, A };
+
+    const tokens                     slot = cat({ img_p1, img_a1_gen, img_u2, img_a2_gen });
+    const size_t                     a2   = img_p1.size() + img_a1_gen.size() + img_u2.size();
+    const std::vector<server_answer> recs = {
+        { img_p1.size(), img_p1.size() + img_a1_gen.size(), EOG },
+        { a2,            slot.size(),                       EOG },
+    };
+    const server_answer_same same = [](const tokens & gen, const tokens & ren) {
+        return text(gen) == text(ren);
+    };
+
+    const tokens               prompt       = cat({ img_p1, img_a1_ren, img_u2, img_a2_ren, img_u3 });
+    const std::vector<int64_t> cells_before = image_cells(prompt);
+
+    std::vector<server_splice_step>  steps;
+    std::vector<server_splice_shift> shifts;
+    const tokens                     out = server_splice_answers(slot, prompt, recs, same, steps, &shifts);
+
+    expect(out == cat({ img_p1, img_a1_gen, img_u2, img_a2_gen, img_u3 }),
+           "issue #4: both answers are spliced back to the slot's generated tokens");
+    expect(shifts.size() == 2 && shifts[0].delta == -2 && shifts[1].delta == -1,
+           "issue #4: each spliced answer reports its own delta");
+    expect(shifts.size() == 2 && prompt[static_cast<size_t>(shifts[1].at)] == img_a2_ren[0],
+           "issue #4: a shift's cell is stated in the original prompt (the second answer's first token)");
+
+    std::vector<int64_t> cells_after;
+    for (const int64_t c : cells_before) {
+        cells_after.push_back(server_splice_move_cell(shifts, c));
+    }
+    const bool three = cells_before.size() == 3;
+    expect(three && cells_after[0] == cells_before[0], "issue #4: an image before the first spliced answer keeps its cell");
+    expect(three && cells_after[1] == cells_before[1] - 2,
+           "issue #4: an image right before the second answer moves by the first answer's delta only");
+    expect(three && cells_after[2] == cells_before[2] - 3,
+           "issue #4: an image after both answers moves by the sum of both deltas");
+    expect(server_splice_first_stale_image(out, cells_after, IMG) == -1,
+           "issue #4: every moved cell holds the image token in the spliced prompt");
+
+    expect(server_splice_first_stale_image(out, cells_before, IMG) == 1,
+           "issue #4: the cell check names the first image whose unmoved cell no longer holds the image token");
+    expect(server_splice_first_stale_image(out, { static_cast<int64_t>(out.size()) }, IMG) == 0,
+           "issue #4: the cell check refuses a cell past the end of the prompt");
+
+    std::vector<server_splice_step>  steps_ext;
+    std::vector<server_splice_shift> shifts_ext;
+    const tokens                     extension = cat({ slot, img_u3 });
+    expect(server_splice_answers(slot, extension, recs, same, steps_ext, &shifts_ext) == extension && shifts_ext.empty(),
+           "issue #4: a prompt that only extends the slot reports no shifts");
+}
+
 }  // namespace
 
 int main() {
@@ -191,6 +270,9 @@ int main() {
 
     // no records (a new slot, or answers that did not end at end-of-generation): today's behaviour
     check("no records", held, {}, cat({ p1, a1_ren, u2, a2_gen, u3 }), cat({ p1, a1_ren, u2, a2_gen, u3 }), {});
+
+    // issue #4: splicing changes the prompt's length, so the image cells the tokenizer computed must move with it
+    issue4_image_cells_follow_the_splice();
 
     // the slot's tokens truncated inside the second answer: its record goes, the first stays
     {

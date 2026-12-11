@@ -28,6 +28,15 @@ struct server_splice_step {
 // whether the prompt's copy of an answer (ren) is the generated one (gen) in substance
 using server_answer_same = std::function<bool(const std::vector<int32_t> & gen, const std::vector<int32_t> & ren)>;
 
+// where a splice moved the prompt's images: an image at or after cell `at` moves by `delta`. Every shift is stated
+// against the prompt's ORIGINAL cells (next's), so a caller compares each cell before adding anything and sums the
+// deltas (server_splice_move_cell).
+struct server_splice_shift {
+    size_t  index = 0;
+    int64_t at    = 0;
+    int64_t delta = 0;
+};
+
 // the slot keeps its first n tokens: drop the answers it no longer holds whole
 void server_answers_keep_first(std::vector<server_answer> & answers, size_t n);
 
@@ -42,4 +51,13 @@ std::vector<int32_t> server_splice_answers(const std::vector<int32_t> &       he
                                            const std::vector<int32_t> &       next,
                                            const std::vector<server_answer> & answers,
                                            const server_answer_same &         same,
-                                           std::vector<server_splice_step> &  steps);
+                                           std::vector<server_splice_step> &  steps,
+                                           std::vector<server_splice_shift> * shifts = nullptr);
+
+// the cell of `next` that moved to this cell of the spliced prompt
+int64_t server_splice_move_cell(const std::vector<server_splice_shift> & shifts, int64_t cell);
+
+// the index of the first image whose cell is past the prompt or does not hold the image token; -1 when all do
+int64_t server_splice_first_stale_image(const std::vector<int32_t> & prompt,
+                                        const std::vector<int64_t> & cells,
+                                        int32_t                      image_token);

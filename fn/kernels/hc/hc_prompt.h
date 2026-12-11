@@ -68,6 +68,8 @@ struct hcp_weights {
     // layout, w_down_mix_bytes: Q8_0 low-rank rows, BF16 inject rows; up the Q8_0 up layout); hct_convert decodes
     // each value exactly (d x q, or the BF16) before its row's scaling, so only the FP16 rounding differs from BF16's
     bool             q8        = false;
+    // F16P1 (QFFL7 7A): when q8 is false and f16 is true, down[] and up[] hold IEEE FP16 values instead of BF16
+    bool             f16       = false;
 };
 
 struct hcp_args {
@@ -180,7 +182,8 @@ struct hcp_resources {
 
 // 0: down (BF16), 1: down (Q8_0), 2: mid, 3: up (BF16), 4: up (Q8_0); PB3: 5 split, 6 tensor down, 7 tensor mid,
 // 8 tensor up, 9 convert; APF1 Part 4 fused: 10 split (BF16), 11 split (Q8_0), 12 down (BF16), 13 down (Q8_0),
-// 14 down (Q8_0, small tile), 15 up (BF16), 16 up (Q8_0), 17 up (Q8_0, small tile)
+// 14 down (Q8_0, small tile), 15 up (BF16), 16 up (Q8_0), 17 up (Q8_0, small tile). PF1: 5, 6, 8, 10 .. 13, 15 and 16
+// the 8-warp kernels (hct_split8, hct_down8, hct_up8) that replaced the 4-warp tiles past the small chunks
 bool hcp_kernel_resources(int32_t which, hcp_resources & r);
 
 }  // namespace fn::hc

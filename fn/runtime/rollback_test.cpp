@@ -194,18 +194,48 @@ bool snapshot(rt::target & t, md::model & m, state_hash & s) {
                 s.h[4] = hash_bytes(s.h[4] ^ tag, u.data(), u.size() * 2);
             }
             if (st.idx_keys != nullptr) {
-                if (!get(u, st.idx_keys, size_t(n) * fn::qsa::head_dim) ||
-                    !get(f, st.idx_summaries, fn::qsa::summary_bytes(blocks) / 4)) {
+                const int32_t tail = static_cast<int32_t>(n % fn::qsa::ratio);
+                const int32_t base = static_cast<int32_t>((n - tail) & fn::qsa::key_ring_mask);
+                if (tail > 0 && !get(u, st.idx_keys + size_t(base) * fn::qsa::head_dim,
+                                     size_t(tail) * fn::qsa::head_dim)) {
                     return false;
+                }
+                if (tail == 0) {
+                    u.clear();
                 }
                 s.h[5] = hash_bytes(s.h[5] ^ tag, u.data(), u.size() * 2);
                 uint64_t h = s.h[6] ^ tag;
-                for (int32_t b = 0; b < blocks; ++b) {
-                    for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
-                        one[size_t(e)] =
-                            f[size_t(b / 32) * 4096 + size_t(e / 4) * 128 + size_t(b % 32) * 4 + size_t(e % 4)];
+                if (st.idx_f16) {
+                    const int32_t n_tiles = (blocks + fn::qsa::tile_blocks - 1) / fn::qsa::tile_blocks;
+                    std::vector<uint16_t> tile16(size_t(fn::qsa::tile_u4_f16) * 8);
+                    std::vector<uint16_t> one16(size_t(fn::qsa::head_dim));
+                    const uint8_t * sbase = reinterpret_cast<const uint8_t *>(st.idx_summaries);
+                    for (int32_t t0 = 0; t0 < n_tiles; ++t0) {
+                        const uint16_t * tp = reinterpret_cast<const uint16_t *>(
+                            sbase + int64_t(t0) * st.idx_stride * fn::qsa::tile_bytes_f16);
+                        if (!get(tile16, tp, tile16.size())) {
+                            return false;
+                        }
+                        const int32_t b_end = std::min(blocks, (t0 + 1) * fn::qsa::tile_blocks);
+                        for (int32_t b = t0 * fn::qsa::tile_blocks; b < b_end; ++b) {
+                            const int32_t lb = b % fn::qsa::tile_blocks;
+                            for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
+                                one16[size_t(e)] = tile16[size_t(e / 8) * 256 + size_t(lb) * 8 + size_t(e % 8)];
+                            }
+                            h = hash_bytes(h, one16.data(), one16.size() * 2);
+                        }
                     }
-                    h = hash_bytes(h, one.data(), one.size() * 4);
+                } else {
+                    if (!get(f, st.idx_summaries, fn::qsa::summary_bytes(blocks) / 4)) {
+                        return false;
+                    }
+                    for (int32_t b = 0; b < blocks; ++b) {
+                        for (int32_t e = 0; e < fn::qsa::head_dim; ++e) {
+                            one[size_t(e)] =
+                                f[size_t(b / 32) * 4096 + size_t(e / 4) * 128 + size_t(b % 32) * 4 + size_t(e % 4)];
+                        }
+                        h = hash_bytes(h, one.data(), one.size() * 4);
+                    }
                 }
                 s.h[6] = h;
             }
@@ -419,6 +449,9 @@ int fnfl_rollback_test(const fnfl_target_args & a) {
         lp.model_path = a.model_path;
         lp.draft_path = a.draft_path;
         lp.ple_table = a.ple_table;
+        lp.kv_q8 = a.kv_q8;
+        lp.draft_kv_q8 = a.draft_kv_q8;
+        lp.idx_f16 = a.idx_f16;
         fn::loader::run_load_report lr;
         std::string err;
         if (!fn::loader::load_for_run(lp, 8192, *m, lr, err)) {

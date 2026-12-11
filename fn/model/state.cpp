@@ -90,8 +90,8 @@ int64_t pass_embed_bytes() {
 }
 
 int64_t pass_head_bytes() {
-    return align256(int64_t(round_rows) * fn::hc::n_mom * 4) + align256(int64_t(round_rows) * 1280 * 4) +
-           align256(int64_t(round_rows) * 2560 * 4) + align256(int64_t(round_rows) * 2 * 4);
+    // KVM1: drop dead pre-HC3 buffers ([5][1280] and [5][2560] F32)
+    return align256(int64_t(round_rows) * fn::hc::n_mom * 4) + align256(int64_t(round_rows) * 2 * 4);
 }
 
 static_assert(gdn_record_step_bytes == int64_t(fn::gdn::rec_step_floats) * 4 &&
@@ -106,37 +106,65 @@ int32_t window::gdn_layers() const {
     return n;
 }
 
+int32_t window_qsa_layers(const window & w) {
+    int32_t n = 0;
+    for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+        n += w.layer(l) ? 1 : 0;
+    }
+    return n;
+}
+
+int32_t window_index_owned(const window & w, int32_t card) {
+    int32_t n = 0;
+    for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+        if (w.layer(l) && index_owner(l) == card) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+bool kv_q8_scales_merged(const window & w, bool draft_kv_q8) {
+    const int32_t n_q8 = window_qsa_layers(w) + (w.head && draft_kv_q8 ? 1 : 0);
+    return n_q8 <= 8;
+}
+
 int64_t checkpoint_bytes(const state_params & p) {
-    // TTTS1: the window's GDN layers, its PLE history (layer 1) and the draft's carry (the head)
+    // TTTS1: the window's GDN layers, its PLE history (layer 1) and the draft's carry (the head);
+    // KVM1: plus max 3 tail cells per owned index key ring (0..3 contiguous BF16 cells)
     const int64_t gdn = int64_t(gdn_heads_card) * gdn_head_dim * gdn_head_dim * 4 + gdn_record_bytes / 2;
     const int64_t conv = int64_t(gdn_conv_channels_card) * gdn_conv_history * 4;
     const int64_t ple  = p.win.ple() ? int64_t(ple_channels_card) * (p.ple_conv_kernel - 1) * p.ple_ngram * 4 : 0;
-    return int64_t(p.win.gdn_layers()) * (gdn + conv) + ple + (p.win.head ? int64_t(4) * 1280 * 4 : 0);
+    const int32_t max_owned = std::max(window_index_owned(p.win, 0), window_index_owned(p.win, 1));
+    const int64_t idx_tail =
+        int64_t(max_owned + (p.win.head && p.draft_sparse ? 1 : 0)) * fn::qsa::n_tail * fn::qsa::head_dim * 2;
+    return int64_t(p.win.gdn_layers()) * (gdn + conv) + ple + (p.win.head ? int64_t(4) * 1280 * 4 : 0) + idx_tail;
 }
 
-int64_t bytes_per_cell(int32_t card, bool kv_q8, const window & w) {
-    // TTTS1: the window's QSA layers (and their owned indexers), the draft's KV and index with the head
-    int32_t qsa = 0, owned = 0;
-    for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
-        if (w.layer(l)) {
-            ++qsa;
-            owned += index_owner(l) == card ? 1 : 0;
-        }
-    }
-    // K0: BF16 K and V; KV8: int8 codes and the two scale rows (the scale rows keep every layer's groups)
-    const int64_t kv          = kv_q8 ? int64_t(qsa) * 2 * kv_head_dim + int64_t(2) * kv_q8_scale_stride * 2 :
-                                        int64_t(qsa) * 2 * kv_head_dim * 2;
-    const int64_t draft_kv    = w.head ? int64_t{ 2 } * kv_head_dim * 2 : 0;  // F16 K and V
-    const int64_t index       = int64_t(owned) * (fn::qsa::head_dim * 2 + fn::qsa::head_dim * 4 / fn::qsa::ratio);
-    // SP2: the draft index on both cards (card 1's weight copies are fixed bytes, not per cell)
-    const int64_t draft_index = w.head ? fn::qsa::head_dim * 2 + fn::qsa::head_dim * 4 / fn::qsa::ratio : 0;
-    return kv + draft_kv + index + draft_index;
+int64_t bytes_per_cell(int32_t        card,
+                       bool           kv_q8,
+                       const window & w,
+                       bool           draft_sparse,
+                       bool           draft_kv_q8,
+                       bool           idx_f16) {
+    const int32_t qsa   = window_qsa_layers(w);
+    const int32_t owned = window_index_owned(w, card);
+    const int32_t n_scale_parts = kv_q8 ? (kv_q8_scales_merged(w, draft_kv_q8) ? 1 : 2) : 0;
+    const int64_t kv = kv_q8 ? int64_t(qsa) * 2 * kv_head_dim + int64_t(n_scale_parts) * kv_q8_scale_stride * 2 :
+                               int64_t(qsa) * 2 * kv_head_dim * 2;
+    const int64_t draft_elem = draft_kv_q8 ? 1 : 2;
+    const int64_t draft_extra_scale = (w.head && draft_kv_q8 && !kv_q8) ? int64_t(kv_q8_scale_stride) * 2 : 0;
+    const int64_t draft_kv = w.head ? int64_t(2) * kv_head_dim * draft_elem + draft_extra_scale : 0;
+    const int32_t ns = owned + (w.head && draft_sparse ? 1 : 0);
+    // KVM1: raw index keys are fixed 16-cell rings (0 bytes/cell); summaries are F32 per-layer or tile-interleaved FP16
+    const int64_t summ = idx_f16 ? int64_t((ns + 1) & ~1) * (fn::qsa::head_dim * 2 / fn::qsa::ratio) :
+                                   int64_t(ns) * (fn::qsa::head_dim * 4 / fn::qsa::ratio);
+    return kv + draft_kv + summ;
 }
 
 bool host_class(const std::string & name, bool /* single */, bool kv_host) {
-    return name == "vision staging (VIS1)" || name == "prefill checkpoints (PF1)" ||
-           (kv_host && (name == "target KV (K0)" || name == "draft KV (F16)" || name == "target index keys (ME6)" ||
-                        name == "draft index keys (ME6)"));
+    return name == "vision staging (VIS1)" || name == "vision host weights (VIS1B)" ||
+           (kv_host && (name == "target KV (K0)" || name == "draft KV (F16)"));
 }
 
 std::vector<buffer_class> state_classes(const state_params & p) {
@@ -159,18 +187,30 @@ std::vector<buffer_class> state_classes(const state_params & p) {
         kv.parts.push_back(both("L" + std::to_string(l) + " V", cells * kv_head_dim * kv_elem));
     }
     if (p.kv_q8) {
-        static_assert(kv_q8_scale_stride >= n_qsa_layers * 4, "KV8: a scale row holds every layer's 4 groups");
-        kv.parts.push_back(both("K scales", cells * kv_q8_scale_stride * 2));
-        kv.parts.push_back(both("V scales", cells * kv_q8_scale_stride * 2));
+        static_assert(kv_q8_scale_stride >= (n_qsa_layers + 1) * 4,
+                      "KV8/KVM1: a scale row holds 12 QSA + 1 draft layer's 4 groups");
+        if (kv_q8_scales_merged(p.win, p.draft_kv_q8)) {
+            kv.parts.push_back(both("KV scales", cells * kv_q8_scale_stride * 2));
+        } else {
+            kv.parts.push_back(both("K scales", cells * kv_q8_scale_stride * 2));
+            kv.parts.push_back(both("V scales", cells * kv_q8_scale_stride * 2));
+        }
     }
     out.push_back(kv);
 
     if (p.win.head) {  // TTTS1: the draft goes with the head
-        out.push_back({
+        const int64_t drf_elem = p.draft_kv_q8 ? 1 : 2;
+        buffer_class  dkv{
             "draft KV (F16)",
-            "kv-cache-design.md: the draft block's F16 K and V, one head a card",
-            { both("L48 K", cells * kv_head_dim * 2), both("L48 V", cells * kv_head_dim * 2) }
-        });
+            p.draft_kv_q8 ? "KVM1 (q8): the draft block's int8 K and V codes, one head a card (scales packed into "
+                            "target KV's scale part, or standalone L48 KV scales when target is BF16)"
+                          : "kv-cache-design.md: the draft block's F16 K and V, one head a card",
+            { both("L48 K", cells * kv_head_dim * drf_elem), both("L48 V", cells * kv_head_dim * drf_elem) }
+        };
+        if (p.draft_kv_q8 && !p.kv_q8) {
+            dkv.parts.push_back(both("L48 KV scales", cells * kv_q8_scale_stride * 2));
+        }
+        out.push_back(std::move(dkv));
     }
 
     if (p.kv_window > 0) {
@@ -179,73 +219,83 @@ std::vector<buffer_class> state_classes(const state_params & p) {
                        "kv_tier.h: per card a K and a V arena of the 13 attention layers' windows (W cells each) and "
                        "the gather area (the whole slot while a prompt stages a layer), and the remap's tables",
                        {both("K arena", arena), both("V arena", arena), both("tables", kv_tier::table_bytes())}});
-        // ME6: the raw index keys' device windows; their history is the two host classes below
-        out.push_back({"index key windows (ME6)",
-                       "kv_tier.h: per card a key arena of 7 windows (the 6 owned target layers, the draft) of W cells "
-                       "x 128 BF16, or one prompt chunk and its first block if larger",
-                       {both("key arena", kv_tier::key_arena_cells(p.kv_window) * fn::qsa::head_dim * 2)}});
     }
-    // ME6: with the host-backed tier the raw index keys are their own (host) classes; the summaries stay here
-    const bool key_tier = p.kv_window > 0;
 
-    buffer_class index{"target index keys and summaries",
-                       key_tier ? "qsa.h: summaries summary_bytes(cells / 4), F32; on the owner (ME6: the raw keys are "
-                                  "the target index keys (ME6) class)"
-                                : "qsa.h: raw keys BF16 [cell][128]; summaries summary_bytes(cells / 4), F32; on the "
-                                  "owner",
-                       {}};
-    buffer_class target_keys{
-        "target index keys (ME6)", "qsa.h: raw keys BF16 [cell][128] on the owner (kv_tier.h)", {}};
+    // KVM1: 16-cell BF16 index key rings (standalone non-pooled slot class; avoids 2 MiB/slot VMM fixed tails)
+    buffer_class key_rings{
+        "index key rings",
+        "KVM1: 16-cell BF16 raw index key rings (4,096 B/layer) for owned target QSA layers and (if sparse) L48",
+        {}
+    };
     for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
         if (!p.win.layer(l)) {
             continue;
         }
-        const int32_t c = index_owner(l);
-        (key_tier ? target_keys : index).parts.push_back(one("L" + std::to_string(l) + " keys", c,
-                                                             cells * fn::qsa::head_dim * 2));
-        index.parts.push_back(one("L" + std::to_string(l) + " summaries", c, (int64_t)fn::qsa::summary_bytes(blocks)));
+        key_rings.parts.push_back(one("L" + std::to_string(l) + " key ring", index_owner(l), fn::qsa::key_ring_bytes));
     }
-    out.push_back(index);
-    if (key_tier) {
-        out.push_back(target_keys);
+    if (p.win.head && p.draft_sparse) {
+        key_rings.parts.push_back(both("L48 key ring", fn::qsa::key_ring_bytes));
+    }
+    out.push_back(std::move(key_rings));
+
+    if (p.idx_f16) {
+        // KVM1 (Stage 2B): combine all owned summary layers on a card (target + draft when sparse) into ONE pooled part
+        // "index summaries (f16)" with even tile stride S = (N_s + 1) & ~1 (exact multiple of 2 MiB VMM granule per
+        // 16,384-cell page; omits "draft index (SP2)")
+        const int32_t ns0 = window_index_owned(p.win, 0) + (p.win.head && p.draft_sparse ? 1 : 0);
+        const int32_t ns1 = window_index_owned(p.win, 1) + (p.win.head && p.draft_sparse ? 1 : 0);
+        const int32_t s0  = (ns0 + 1) & ~1;
+        const int32_t s1  = (ns1 + 1) & ~1;
+        buffer_class index{ "target index keys and summaries",
+                            "qsa.h: KVM1 tile-interleaved FP16 summaries (target + sparse draft combined, even stride "
+                            "S = (N_s + 1) & ~1)",
+                            {} };
+        if (s0 > 0 || s1 > 0) {
+            index.parts.push_back(part{ "index summaries (f16)",
+                                        { s0 > 0 ? int64_t(fn::qsa::summary_bytes_f16(blocks, s0)) : 0,
+                                          s1 > 0 ? int64_t(fn::qsa::summary_bytes_f16(blocks, s1)) : 0 } });
+        }
+        out.push_back(std::move(index));
+    } else {
+        buffer_class index{ "target index keys and summaries",
+                            "qsa.h: summaries summary_bytes(cells / 4), F32 on the owner (KVM1: raw keys moved to "
+                            "16-cell index key rings)",
+                            {} };
+        for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+            if (!p.win.layer(l)) {
+                continue;
+            }
+            const int32_t c = index_owner(l);
+            index.parts.push_back(one("L" + std::to_string(l) + " summaries", c, (int64_t) fn::qsa::summary_bytes(blocks)));
+        }
+        out.push_back(std::move(index));
+
+        // SP2/KVM1: pooled draft summaries only (when sparse); card-1 weight copies live in engine-once "draft head
+        // copy (DR1)" and "select depth" lives in "draft round (DR1)" so kv_pool fixed tails are 0 MiB
+        if (p.win.head && p.draft_sparse) {
+            out.push_back({ "draft index (SP2)",
+                            "qsa.h: L48 summaries summary_bytes(cells / 4), F32 on both cards (KVM1: 0 fixed tail)",
+                            { both("L48 summaries", (int64_t) fn::qsa::summary_bytes(blocks)) } });
+        }
     }
 
-    // SP2 (sparse draft attention, temporary at SP2's disposition): each card computes the same index products and
-    // makes the same selection, so the keys, summaries and the indexer's weights (GGUF on card 0) are on both cards
-    buffer_class draft_index{"draft index (SP2)",
-                             "qsa.h: raw keys BF16 [cell][128] (ME6: the draft index keys (ME6) class); summaries "
-                             "summary_bytes(cells / 4), F32; blk.48.indexer's q_proj, k_proj (BF16) and norms (F32) "
-                             "copied to card 1; the step's select depth (I32); on both cards",
-                             {}};
-    if (!key_tier) {
-        draft_index.parts.push_back(both("L48 keys", cells * fn::qsa::head_dim * 2));
-    }
-    draft_index.parts.push_back(both("L48 summaries", (int64_t)fn::qsa::summary_bytes(blocks)));
-    draft_index.parts.push_back(
-        one("indexer q_proj copy", 1, int64_t(fn::qsa::n_idx_head) * fn::qsa::head_dim * fn::n_embd * 2));
-    draft_index.parts.push_back(one("indexer k_proj copy", 1, int64_t(fn::qsa::head_dim) * fn::n_embd * 2));
-    draft_index.parts.push_back(one("indexer q_norm copy", 1, int64_t(fn::qsa::head_dim) * 4));
-    draft_index.parts.push_back(one("indexer k_norm copy", 1, int64_t(fn::qsa::head_dim) * 4));
-    draft_index.parts.push_back(both("select depth", 4));
+    // DR1 Stage A's re-shard + KVM1: card-1 read-only blk.48.indexer weight copies (engine-once, when sparse)
     if (p.win.head) {
-        out.push_back(draft_index);
-    }
-    if (key_tier && p.win.head) {
-        out.push_back({"draft index keys (ME6)",
-                       "qsa.h: the draft index's raw keys BF16 [cell][128] on both cards (kv_tier.h)",
-                       {both("L48 keys", cells * fn::qsa::head_dim * 2)}});
-    }
-
-    // DR1 Stage A's re-shard (98.68% of the subset's IDs fall in card 0's vocabulary shard): each card's copy of half
-    // the draft subset's output.weight rows, filled at load by head::pack_draft_head from head::draft_ids
-    if (p.win.head) {
-        out.push_back({
+        buffer_class dh{
             "draft head copy (DR1)",
-            "head.h: 32,768 Q5_K rows of 2,560 (head::draft_head_bytes, 57,671,680 bytes) and their ID map, "
-            "I32 [32,768], on each card",
+            "head.h: 32,768 packed draft-head rows and ID map on each card; KVM1: card-1 blk.48.indexer weight copies "
+            "when sparse",
             { both("draft head rows (Q5_K, packed)", fn::head::draft_head_bytes(fn::head::n_draft_card, p.head_q8)),
               both("draft head ID map", int64_t(fn::head::n_draft_card) * 4) }
-        });
+        };
+        if (p.draft_sparse) {
+            dh.parts.push_back(
+                one("indexer q_proj copy", 1, int64_t(fn::qsa::n_idx_head) * fn::qsa::head_dim * fn::n_embd * 2));
+            dh.parts.push_back(one("indexer k_proj copy", 1, int64_t(fn::qsa::head_dim) * fn::n_embd * 2));
+            dh.parts.push_back(one("indexer q_norm copy", 1, int64_t(fn::qsa::head_dim) * 4));
+            dh.parts.push_back(one("indexer k_norm copy", 1, int64_t(fn::qsa::head_dim) * 4));
+        }
+        out.push_back(std::move(dh));
     }
 
     // ME11: two banks and two five-step record sets a layer and card (fn/kernels/gdn/gdn.h), in place of six versions
@@ -297,31 +347,37 @@ std::vector<buffer_class> state_classes(const state_params & p) {
           both("DP2 grid table", (int64_t)fn::dense::grid_bytes),
           both("GDN core workspace", (int64_t)fn::gdn::workspace_bytes()),
           both("QSA attend workspace", (int64_t)fn::qsa::attn::workspace_bytes())}});
-    // TG1: the pass's buffers outside the layers (fn/model/pass.h carves them)
-    out.push_back(
-        {"round and pass (TG1)",
-         "round.h's descriptor, state (with SR1's committed slot) and commit error list; the PLE upload slot e "
-         "[5][2560] F32 and "
-         "ple::workspace_bytes; the embedding's boundary (hres [5][4][1280], hpost [5][4], hx [5][1280]); "
-         "the hidden carry (FC-HEAD3) [5][4][1280]; the head's moments, mixed, full and greedy pairs; the "
-         "logits [5][124160] F32; head::greedy_work_bytes (SP2: five rows)",
-         {both("round descriptor and state", pass_round_bytes()), both("commit error list", pass_commit_bytes()),
-          both("PLE upload slot (B <= 5)", int64_t(round_rows) * 2560 * 4),
-          both("PLE workspace", (int64_t)fn::ple::workspace_bytes()),
-          both("embedding boundary (B <= 5)", pass_embed_bytes()),
-          both("hidden carry (FC-HEAD3, B <= 5)", int64_t(round_rows) * 4 * 1280 * 4),
-          both("head activations (B <= 5)", pass_head_bytes()),
-          both("logits (B <= 5)", int64_t(round_rows) * fn::head::n_vocab_card * 4),
-          both("greedy work", (int64_t)fn::head::greedy_work_bytes())}});
+    // TG1/KVM1: the pass's buffers outside the layers, gated on win.ple() and win.head
+    {
+        buffer_class tg{
+            "round and pass (TG1)",
+            "round.h's descriptor, state (with SR1's committed slot) and commit error list; embedding boundary and "
+            "hidden carry (FC-HEAD3); PLE upload slot and workspace (when win.ple()); head activations, logits and "
+            "greedy work (when win.head)",
+            { both("round descriptor and state", pass_round_bytes()), both("commit error list", pass_commit_bytes()) }
+        };
+        if (p.win.ple()) {
+            tg.parts.push_back(both("PLE upload slot (B <= 5)", int64_t(round_rows) * 2560 * 4));
+            tg.parts.push_back(both("PLE workspace", (int64_t) fn::ple::workspace_bytes()));
+        }
+        tg.parts.push_back(both("embedding boundary (B <= 5)", pass_embed_bytes()));
+        tg.parts.push_back(both("hidden carry (FC-HEAD3, B <= 5)", int64_t(round_rows) * 4 * 1280 * 4));
+        if (p.win.head) {
+            tg.parts.push_back(both("head activations (B <= 5)", pass_head_bytes()));
+            tg.parts.push_back(both("logits (B <= 5)", int64_t(round_rows) * fn::head::n_vocab_card * 4));
+            tg.parts.push_back(both("greedy work", (int64_t) fn::head::greedy_work_bytes()));
+        }
+        out.push_back(std::move(tg));
+    }
     // DR1 Stage C: the draft rounds' buffers outside the layer workspace (fn/model/draft.h carves them); the draft
     // rounds reuse the layer workspace, the embedding boundary, the head's moments and pairs and the greedy work
     if (p.win.head) {
-        out.push_back({
+        buffer_class dr{
             "draft round (DR1)",
             "draft.h: the retained carry and the draft's hidden output [4][1280] F32 (4 streams); X-DRAFT-IN's own "
             "payload [5][6408]; eh_proj's input codes [5][4][5120] and scales [5][4][160][2] and output [5][4][1280]; "
             "DA-TC's q16 [5][12][256] F16 and partials; the draft logits [4][32768] F32 and the head product's work "
-            "(SP2: five catch-up rows, four steps)",
+            "(SP2: five catch-up rows, four steps); KVM1: select depth when sparse",
             { both("retained carry", int64_t(4) * 1280 * 4), both("draft hidden output", int64_t(4) * 1280 * 4),
               both("X-DRAFT-IN own payload", int64_t(fn::draft::max_rows) * fn::xchg::words_draft * 4),
               both("eh_proj input codes", int64_t(fn::draft::max_rows) * 4 * 5120),
@@ -332,65 +388,52 @@ std::vector<buffer_class> state_classes(const state_params & p) {
               both("draft logits", int64_t(fn::samp::max_drafts) * fn::head::n_draft_card * 4),
               both("draft head work", std::max<int64_t>(256, (int64_t) fn::head::logits_work_bytes(
                                                                  fn::head::n_draft_card, p.head_q8))) }
-        });
-    }
-    // SM1: the sampler's per-slot state (samp.h): the options and decision record, the bias table and penalty counts
-    // over the whole vocabulary (both cards hold them, so the re-sharded draft head reads them too), the window's ring
-    // (up to the slot's capacity: penalty_last_n = -1), the retained q of 4 draft rows (SP2; kept lists, and the target
-    // shard's probabilities on the full paths), and the sampler's workspace
-    out.push_back(
-        {"sampler (SM1)",
-         "samp.h: params and record; bias and counts [248,320] each; the ring [cells] I32; q lists "
-         "4 x sizeof(qlist); q shards [4][124160] F32; samp::workspace_bytes",
-         {both("sampler params and record", align256(sizeof(fn::samp::params)) + align256(sizeof(fn::samp::record))),
-          both("logit bias table", int64_t(fn::samp::n_vocab) * 4),
-          both("penalty counts", int64_t(fn::samp::n_vocab) * 4), both("penalty ring", cells * 4),
-          both("retained q lists", int64_t(fn::samp::max_drafts) * int64_t(sizeof(fn::samp::qlist))),
-          both("retained q shards", int64_t(fn::samp::max_drafts) * fn::samp::n_card * 4),
-          both("sampler workspace", (int64_t)fn::samp::workspace_bytes())}});
-    // PF1: the slot's checkpoints at multiples of 8,192 and prompt ends (FC-ST1; KV, index keys and summaries are
-    // restored by their valid lengths, so they are not copied), and two device PLE staging slots of one chunk's rows
-    // each (one being read by the chunk's rounds, the next chunk's uploading)
-    // BG3: pinned host memory (host_class), one book a slot of prefill_checkpoints_per_slot entries, slot-major
-    buffer_class ck{"prefill checkpoints (PF1)",
-                    "FC-ST1: the window's GDN states 24 x 128 x 128 F32 with up to 5 records (ME11) and histories "
-                    "5,120 x 3 F32, the PLE history 5,120 x (conv_kernel - 1) x ngram F32 and the draft's retained "
-                    "carry [4][1280] F32, a checkpoint a card; BG3: a slot n_cells / 8,192 + 1, in host memory",
-                    {}};
-    const int32_t per_slot = prefill_checkpoints_per_slot(p.n_cells);
-    for (int32_t s = 0; s < std::max(p.n_slots, 1); ++s) {
-        for (int32_t i = 0; i < per_slot; ++i) {
-            ck.parts.push_back(
-                both("slot " + std::to_string(s) + " checkpoint " + std::to_string(i), checkpoint_bytes(p)));
+        };
+        if (p.draft_sparse) {
+            dr.parts.push_back(both("select depth", 4));
         }
+        out.push_back(std::move(dr));
     }
-    out.push_back(ck);
-    const int64_t pf_slot = int64_t(prefill_stage_rows) * 2560 * 4;
-    out.push_back({"prefill staging (PF1)",
-                   "FC-PLE1 at prompt rows: two slots of 8,192 rows x 2,560 F32 (one chunk's PLE input e)",
-                   {p.single ? one("PLE staging slot 0", 0, pf_slot) : both("PLE staging slot 0", pf_slot),
-                    p.single ? one("PLE staging slot 1", 0, pf_slot) : both("PLE staging slot 1", pf_slot)}});
-    // PB1: the bulk prompt path's arena (fn/model/prompt.h: the streams, the messages, the family scratch) and the
-    // replicas of the peer's HC and PLE coefficients (FC-PF3's replicated HC) and the draft's full norms
+    // SM1/KVM1: the sampler's per-slot state (samp.h), gated on win.head
+    if (p.win.head) {
+        out.push_back(
+            {"sampler (SM1)",
+             "samp.h: params and record; bias and counts [248,320] each; the ring [cells] I32; q lists "
+             "4 x sizeof(qlist); q shards [4][124160] F32; samp::workspace_bytes",
+             {both("sampler params and record", align256(sizeof(fn::samp::params)) + align256(sizeof(fn::samp::record))),
+              both("logit bias table", int64_t(fn::samp::n_vocab) * 4),
+              both("penalty counts", int64_t(fn::samp::n_vocab) * 4), both("penalty ring", cells * 4),
+              both("retained q lists", int64_t(fn::samp::max_drafts) * int64_t(sizeof(fn::samp::qlist))),
+              both("retained q shards", int64_t(fn::samp::max_drafts) * fn::samp::n_card * 4),
+              both("sampler workspace", (int64_t)fn::samp::workspace_bytes())}});
+    }
+    // PF1/KVM1: two device PLE staging slots, gated on win.ple()
+    if (p.win.ple()) {
+        const int64_t pf_slot = int64_t(prefill_stage_rows) * 2560 * 4;
+        out.push_back({"prefill staging (PF1)",
+                       "FC-PLE1 at prompt rows: two slots of 8,192 rows x 2,560 F32 (one chunk's PLE input e)",
+                       {p.single ? one("PLE staging slot 0", 0, pf_slot) : both("PLE staging slot 0", pf_slot),
+                        p.single ? one("PLE staging slot 1", 0, pf_slot) : both("PLE staging slot 1", pf_slot)}});
+    }
+    // PB1/KVM1: the bulk prompt path's arena and window-scoped HC/PLE replicas
     out.push_back({"prefill arena (PB1)",
                    "prompt.h prompt_arena_bytes: S [8192][4][2560], embeddings, mixed rows, the partial, the prompt "
-                   "messages (P, EMB, SEL, MOM, DMIX), PLE's full history, the family scratch",
+                   "messages (P, EMB, SEL, MOM, DMIX), PLE's full history (when win.ple()), the family scratch",
                    {part{"prompt arena",
-                         {prompt_arena_bytes(prompt_chunk_rows, prompt_half_rows, p.single, 0),
-                          prompt_arena_bytes(prompt_chunk_rows, prompt_half_rows, p.single, 1)}}}});
+                         {prompt_arena_bytes(prompt_chunk_rows, prompt_half_rows, p.single, 0, p.win.ple()),
+                          prompt_arena_bytes(prompt_chunk_rows, prompt_half_rows, p.single, 1, p.win.ple())}}}});
     out.push_back({ "HC and PLE replicas (PB1)",
-                    "prompt.h prompt_replica_bytes: the peer's w_down, w_up and gamma of the 96 HC sublayers, its PLE "
-                    "key, value, norms and taps, the draft's full enorm and hnorm",
-                    { both("replicas", prompt_replica_bytes(p.single, p.ple_kv, p.ple_conv32)) } });
+                    "prompt.h prompt_replica_bytes: window-scoped HC sublayer replicas, PLE replicas (when win.ple()), "
+                    "and draft norms (when win.head)",
+                    { both("replicas", prompt_replica_bytes(p.single, p.ple_kv, p.ple_conv32, p.win)) } });
     return out;
 }
 
 bool slot_class(const std::string & name) {
-    // MXMU1: with the host-backed tier each slot keeps its own history (the ME6 host keys) and device window
-    return pooled_class(name) || name == "GDN state" || name == "convolution histories" ||
-           name == "round and pass (TG1)" || name == "draft round (DR1)" || name == "sampler (SM1)" ||
-           name == "target index keys (ME6)" || name == "draft index keys (ME6)" || name == "KV tier (ME1)" ||
-           name == "index key windows (ME6)";
+    // KVM1: "index key rings" is a standalone non-pooled slot class (avoids 2 MiB/slot VMM fixed tails)
+    return pooled_class(name) || name == "index key rings" || name == "GDN state" ||
+           name == "convolution histories" || name == "round and pass (TG1)" || name == "draft round (DR1)" ||
+           name == "sampler (SM1)" || name == "KV tier (ME1)";
 }
 
 bool pooled_class(const std::string & name) {
@@ -417,19 +460,22 @@ int64_t vision_plane_bytes(int32_t rows) {
 }
 
 std::vector<buffer_class> vision_classes(const vision_params & p) {
+    // VIS1B (p.host_weights): the weight part and the scratch are 0 on the device (Route B borrows them per image)
+    // and the fourth class below holds each card's share in pinned host memory instead
     buffer_class w{ "vision weights (VIS1)",
                     "fn/vision/sizes.h weight_bytes: card 0 blocks 0-13 and the patch embedding, card 1 blocks 14-26 "
-                    "and the merger; one box: the image token's embedding row (state.h vtr_*)",
+                    "and the merger; one box: the image token's embedding row (state.h vtr_*); Route B: 0 weight "
+                    "bytes, the share is host-pinned below and borrowed per image",
                     {} };
     w.parts.push_back({
-        "encoder weights", { p.weights[0], p.weights[1] }
+        "encoder weights", { p.host_weights ? 0 : p.weights[0], p.host_weights ? 0 : p.weights[1] }
     });
     w.parts.push_back(both("image token row (the draft)", p.token_row ? vision_token_row_bytes : 0));
     buffer_class d{ "vision work (VIS1)",
                     "fn/vision/sizes.h plan_scratch(16,384 patches); a lane's encoder rows 4,096 x 2,560 F32, supplied "
                     "rows lane rows x 1,280 F32 and rope planes",
                     {} };
-    d.parts.push_back(both("encoder scratch", p.scratch));
+    d.parts.push_back(both("encoder scratch", p.host_weights ? 0 : p.scratch));
     for (int32_t l = 0; l < 2; ++l) {
         const bool        on   = l < p.lanes;
         const int32_t     rows = on ? p.lane_rows[l] : 0;
@@ -452,7 +498,19 @@ std::vector<buffer_class> vision_classes(const vision_params & p) {
         h.parts.push_back(both("plane slots (lane " + std::to_string(l) + ")",
                                l < p.lanes ? 2 * vision_plane_bytes(p.lane_rows[l]) : 0));
     }
-    return { w, d, h };
+    std::vector<buffer_class> out{ w, d, h };
+    if (p.host_weights) {
+        buffer_class hw{ "vision host weights (VIS1B)",
+                         "Route B: each card's converted share, the exact bytes vision::device_weights::copy_to_host "
+                         "saves from one upload of the same share (fn/vision/sizes.h weight_bytes a card); pinned, "
+                         "not mapped; the device arena is cudaMalloc'd at each borrow and freed when the queue drains",
+                         {} };
+        hw.parts.push_back({
+            "converted weights", { p.weights[0], p.weights[1] }
+        });
+        out.push_back(std::move(hw));
+    }
+    return out;
 }
 
 buffer_class chunk_class(int32_t chunk_rows) {

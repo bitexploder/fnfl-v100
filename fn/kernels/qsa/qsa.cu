@@ -5,6 +5,7 @@
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace fn::qsa {
 namespace {
@@ -127,16 +129,17 @@ struct update_kargs {
     float scale, bias, eps;
     int32_t ncols;
     rope_params rope;
-    const float * ik;   // the new cells' raw keys (QA2), F32
-    uint16_t * key_out; // where they are stored
+    const float * ik;   // the new cells' raw keys (QA2 / KVM1 prompt), F32
+    uint16_t * key_out; // round form: 16-cell key ring where new cells are stored (null in prompt form)
     int32_t new_first;  // the first new cell
     int32_t n_new;
     const int32_t * depth; // the round form: first, count, new_first and n_new from the device depth (n_new = rows)
-    int32_t cap;           // the round form: the key cache's cells
-    const int64_t * shift; // ME6, the round form: optional device word w; cell c at keys + (c - *w) * head_dim
+    int32_t cap;           // the round form: the slot's capacity
     const int32_t * off;   // MUP1: the round form's rotary offset (device word; null: off0)
     int32_t off0;          // MUP1: the cache form's rotary offset
     const int32_t * planes; // VIS1: the cache form's blocks' first rows' planes [count][4] (null: cell + offset)
+    int64_t key_mask;       // KVM1: key_ring_mask (15) for 16-cell ring, ~0 for linear test buffer
+    int32_t f16_stride;     // KVM1 (Stage 2B): tile-interleaved stride S (used when F16 == true)
 };
 
 // round to nearest even (finite keys), as the cache stores them
@@ -145,11 +148,18 @@ __device__ __forceinline__ uint16_t bf16_rn(float f) {
     return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
+__device__ __forceinline__ __half2 qsa_h2_of(uint32_t u) {
+    __half2 h;
+    memcpy(&h, &u, 4);
+    return h;
+}
+
 // One warp a block: the mean of its 4 cells' raw keys, norm and rope at position 4b, as qsa_pool_rope_f32 computes it
-// (members summed in cell order, then scale * x + bias), stored as F32 in the tiled layout.
+// (members summed in cell order, then scale * x + bias), stored as F32 (F16=false) or tile-interleaved FP16 (F16=true).
 // FMS2 (build item 2): summary_update_kernel's warp; L, the joint catch-up's lanes launch: the new cells *rows (the
 // lane's descriptor's) instead of a.n_new
-template <bool L> __device__ __forceinline__ void update_warp(const update_kargs & a, const int32_t * rows) {
+template <bool L, bool F16 = false>
+__device__ __forceinline__ void update_warp(const update_kargs & a, const int32_t * rows) {
     const int lane = threadIdx.x & 31;
     const int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int32_t n_new = L && rows != nullptr ? *rows : a.n_new;
@@ -162,18 +172,17 @@ template <bool L> __device__ __forceinline__ void update_warp(const update_kargs
         first = new_first / ratio;
         count = (new_first + n_new) / ratio - first;
     }
-    if (i >= count + n_new) {
+    const int32_t write_new = a.key_out != nullptr ? n_new : 0;
+    if (i >= count + write_new) {
         return;
     }
-    // ME6: the host-backed tier's window start (graph mode); the window holds every cell the launch touches
-    const int64_t shift = a.shift != nullptr ? *a.shift : 0;
     if (i >= count) {
-        // a new cell's raw key: the warp stores its 128 values rounded to BF16
+        // KVM1: a new cell's raw key stored in the 16-cell ring at (cell & key_ring_mask)
         const int n = i - count;
+        const int slot = static_cast<int>((static_cast<int64_t>(new_first) + n) & key_ring_mask);
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
-            a.key_out[(static_cast<int64_t>(new_first) + n - shift) * head_dim + m * 32 + lane] =
-                bf16_rn(a.ik[n * head_dim + m * 32 + lane]);
+            a.key_out[slot * head_dim + m * 32 + lane] = bf16_rn(a.ik[n * head_dim + m * 32 + lane]);
         }
         return;
     }
@@ -183,11 +192,12 @@ template <bool L> __device__ __forceinline__ void update_warp(const update_kargs
     for (int r = 0; r < ratio; ++r) {
         const int64_t c = static_cast<int64_t>(b) * ratio + r;
         const int64_t n = c - new_first;
-        const uint16_t * k = a.keys + (c - shift) * head_dim;
+        const uint16_t * k = a.keys + (c & a.key_mask) * head_dim;
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
-            // a cell this launch writes is taken from ik, never read back from the cache
-            const uint16_t h = n >= 0 && n < n_new ? bf16_rn(a.ik[n * head_dim + m * 32 + lane]) : k[m * 32 + lane];
+            // a cell this launch provides is taken from ik, never read back from the ring
+            const uint16_t h =
+                (a.ik != nullptr && n >= 0 && n < n_new) ? bf16_rn(a.ik[n * head_dim + m * 32 + lane]) : k[m * 32 + lane];
             const float v = __uint_as_float(static_cast<uint32_t>(h) << 16);
             x[m] = r == 0 ? v : x[m] + v;
         }
@@ -201,28 +211,44 @@ template <bool L> __device__ __forceinline__ void update_warp(const update_kargs
     // planes are all the cell plus the offset, the same integer
     const int32_t pos = a.planes != nullptr ? __ldg(a.planes + 4 * i + imrope_plane(lane)) : b * ratio + off;
     norm_rope(x, a.k_norm, a.eps, a.ncols, pos, a.rope, lane);
-    float * tile =
-        a.summaries + static_cast<int64_t>(b / tile_blocks) * (n_chunk * tile_blocks * 4) + (b % tile_blocks) * 4;
+    if constexpr (F16) {
+        // KVM1 (Stage 2B): clamp finite values to [-65504, 65504] and store in tile-interleaved FP16 layout
+        uint16_t * tile16 = reinterpret_cast<uint16_t *>(a.summaries) +
+                            static_cast<int64_t>(b / tile_blocks) * a.f16_stride * (tile_u4_f16 * 8) +
+                            (b % tile_blocks) * 8;
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-        const int e = m * 32 + lane;
-        tile[(e / 4) * (tile_blocks * 4) + e % 4] = x[m];
+        for (int m = 0; m < 4; ++m) {
+            const int e = m * 32 + lane;
+            const float vf = isfinite(x[m]) ? fminf(fmaxf(x[m], -65504.0f), 65504.0f) : x[m];
+            tile16[(e / 8) * (tile_blocks * 8) + (e % 8)] = __half_as_ushort(__float2half_rn(vf));
+        }
+    } else {
+        float * tile =
+            a.summaries + static_cast<int64_t>(b / tile_blocks) * (n_chunk * tile_blocks * 4) + (b % tile_blocks) * 4;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int e = m * 32 + lane;
+            tile[(e / 4) * (tile_blocks * 4) + e % 4] = x[m];
+        }
     }
 }
 
+template <bool F16 = false>
 __global__ void __launch_bounds__(128) summary_update_kernel(const update_kargs a) {
-    update_warp<false>(a, nullptr);
+    update_warp<false, F16>(a, nullptr);
 }
 
 // FMS2 (build item 2, the joint catch-up): lanes 2 .. 4 in one launch, blockIdx.y the lane, each lane's new cells
 // *rows[u] (read on the device: its descriptor's rows); build item 3: rows[u] null, a[u].n_new
-struct update_lanes_kargs {
-    update_kargs a[fn::xchg::max_lanes];
-    const int32_t * rows[fn::xchg::max_lanes];
+// F16P2b: N lane slots in each lanes kernel's arguments (fn::xchg::lanes_cap)
+template <int N> struct update_lanes_kargs {
+    update_kargs a[N];
+    const int32_t * rows[N];
 };
 
-__global__ void __launch_bounds__(128) summary_update_lanes_kernel(const __grid_constant__ update_lanes_kargs p) {
-    update_warp<true>(p.a[blockIdx.y], p.rows[blockIdx.y]);
+template <int N, bool F16 = false>
+__global__ void __launch_bounds__(128) summary_update_lanes_kernel(const __grid_constant__ update_lanes_kargs<N> p) {
+    update_warp<true, F16>(p.a[blockIdx.y], p.rows[blockIdx.y]);
 }
 
 // ---- launch 1: score ----
@@ -243,6 +269,7 @@ struct score_kargs {
     uint16_t * lanes;
     uint32_t mz; // an opaque zero (order_after)
     const int32_t * off; // MUP1: the rotary offset (device word; null: 0)
+    int32_t f16_stride;  // KVM1 (Stage 2B): tile-interleaved stride S (used when F16 == true)
 };
 
 // acc += the 4 summary elements s times the query elements a, in element order
@@ -275,10 +302,12 @@ __device__ __forceinline__ uint4 load_chunk(const uint4 * p, bool ok) {
 // cell N with depth N - 1, so it sees the N / 4 whole blocks of the processed prefix. The target's launches are QA = 0.
 // FMS2 (build item 3, W3): the kernel's body, a's tiles over blockIdx.x; L false: score_kernel's, L true: a lane's of
 // score_lanes_kernel (its own instantiation, so the lone kernel's code is its own)
-template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_body(const score_kargs & a) {
-    static_assert(n_chunk % D == 0, "D must divide the chunks");
+template <int B, int D, int QA, bool L, bool F16 = false>
+__device__ __forceinline__ void score_body(const score_kargs & a) {
+    constexpr int NC = F16 ? n_chunk_f16 : n_chunk;
+    static_assert(NC % D == 0, "D must divide the chunks");
     constexpr int NV = B * n_idx_head;
-    constexpr int LAG = B >= 3 && D == 4 ? 1 : 2;
+    constexpr int LAG = F16 ? 1 : (B >= 3 && D == 4 ? 1 : 2);
     __shared__ float4 qs[NV][head_dim / 4];
 
     const int lane = threadIdx.x & 31;
@@ -304,8 +333,9 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
     }
 
     // the first D chunks of this warp's first tile
+    const int64_t tstride = F16 ? static_cast<int64_t>(a.f16_stride) * tile_u4_f16 : static_cast<int64_t>(tile_u4);
     uint4 ring[D];
-    const uint4 * cur = a.summaries + static_cast<int64_t>(tile) * tile_u4 + lane;
+    const uint4 * cur = a.summaries + static_cast<int64_t>(tile) * tstride + lane;
     bool cur_ok = tile < n_tiles && tile * tile_blocks + lane < n_vis_max;
 #pragma unroll
     for (int c = 0; c < D; ++c) {
@@ -331,7 +361,7 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
     const uint32_t qs_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&qs[0][0]));
     for (; tile < n_tiles; tile += G) {
         const int next = tile + G;
-        const uint4 * nxt = a.summaries + static_cast<int64_t>(next) * tile_u4 + lane;
+        const uint4 * nxt = a.summaries + static_cast<int64_t>(next) * tstride + lane;
         const bool next_ok = next < n_tiles && next * tile_blocks + lane < n_vis_max;
 
         // the queries do not change from tile to tile; an opaque zero keeps ptxas from hoisting their shared reads
@@ -347,11 +377,11 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
         // the refill address carries an opaque zero of the arrived bytes, so it issues on arrival and not earlier.
         uint32_t z = 0u; // chunk c - 1's last FMA result (raw bits), masked to a zero where it orders
 #pragma unroll 1
-        for (int c0 = 0; c0 < n_chunk; c0 += D) {
-            const bool same = c0 + D < n_chunk;
+        for (int c0 = 0; c0 < NC; c0 += D) {
+            const bool same = c0 + D < NC;
             const uint4 * src = same ? cur + (c0 + D) * chunk_u4 : nxt;
             const bool src_ok = same ? cur_ok : next_ok;
-            const uint32_t qc = qrow + 16u * c0;
+            const uint32_t qc = qrow + (F16 ? 32u : 16u) * c0;
 #pragma unroll
             for (int j = 0; j < D; ++j) {
                 // take: chunk c's bytes leave the ring through an opaque-zero OR (after chunk c - 1's last FMA), so
@@ -363,17 +393,38 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
                 const uint32_t w[4] = {r.x | zz, r.y | zz, r.z | zz, r.w | zz};
                 ring[j] = load_chunk(src + j * chunk_u4 + order_after(w[0] ^ w[1] ^ w[2] ^ w[3], a.mz), src_ok);
                 __syncwarp();
-                const float s[4] = {__uint_as_float(w[0]), __uint_as_float(w[1]), __uint_as_float(w[2]),
-                                    __uint_as_float(w[3])};
-                // vector v's query reads wait for vector v - LAG's FMAs: at most LAG vectors' query values in registers
-                // (LAG 1 at B >= 3 keeps D = 4 within 704 threads' registers). The shared byte address ORs in the opaque
-                // zero: (x & mz) | qj is one LOP3 (ALU pipe) a vector, and the vector's offset is the load's immediate.
-                const uint32_t qj = qc + 16u * j;
+                if constexpr (F16) {
+                    const uint32_t qj = qc + 32u * j;
+#pragma unroll 1
+                    for (int h2 = 0; h2 < 2; ++h2) {
+                        const uint32_t u0 = h2 == 0 ? w[0] : w[2];
+                        const uint32_t u1 = h2 == 0 ? w[1] : w[3];
+                        const float2 p0 = __half22float2(qsa_h2_of(u0));
+                        const float2 p1 = __half22float2(qsa_h2_of(u1));
+                        const float s[4] = {p0.x, p0.y, p1.x, p1.y};
+                        const uint32_t qh = qj + static_cast<uint32_t>(h2 * 16);
 #pragma unroll
-                for (int v = 0; v < NV; ++v) {
-                    const uint32_t x = v < LAG ? z : __float_as_uint(acc[v - LAG]);
-                    const uint32_t qa = (x & a.mz) | qj;
-                    acc[v] = dot4(s, lds128(qa + static_cast<uint32_t>(v * head_dim * 4)), acc[v]);
+                        for (int v = 0; v < NV; ++v) {
+                            const uint32_t x = v < LAG ? z : __float_as_uint(acc[v - LAG]);
+                            const uint32_t qa = (x & a.mz) | qh;
+                            acc[v] = dot4(s, lds128(qa + static_cast<uint32_t>(v * head_dim * 4)), acc[v]);
+                        }
+                        z = __float_as_uint(acc[NV - 1]);
+                    }
+                } else {
+                    const float s[4] = {__uint_as_float(w[0]), __uint_as_float(w[1]), __uint_as_float(w[2]),
+                                        __uint_as_float(w[3])};
+                    // vector v's query reads wait for vector v - LAG's FMAs: at most LAG vectors' query values in
+                    // registers (LAG 1 at B >= 3 keeps D = 4 within 704 threads' registers). The shared byte address
+                    // ORs in the opaque zero: (x & mz) | qj is one LOP3 (ALU pipe) a vector, and the vector's offset
+                    // is the load's immediate.
+                    const uint32_t qj = qc + 16u * j;
+#pragma unroll
+                    for (int v = 0; v < NV; ++v) {
+                        const uint32_t x = v < LAG ? z : __float_as_uint(acc[v - LAG]);
+                        const uint32_t qa = (x & a.mz) | qj;
+                        acc[v] = dot4(s, lds128(qa + static_cast<uint32_t>(v * head_dim * 4)), acc[v]);
+                    }
                 }
                 z = __float_as_uint(acc[NV - 1]);
             }
@@ -405,20 +456,20 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
     }
 }
 
-template <int B, int D, int QA = 0>
+template <int B, int D, int QA = 0, bool F16 = false>
 __global__ void __launch_bounds__(score_threads<D>(), 1) score_kernel(const score_kargs a) {
-    score_body<B, D, QA, false>(a);
+    score_body<B, D, QA, false, F16>(a);
 }
 
 // FMS2 (build item 3, W3): the joint verify round's lanes in one launch, blockIdx.y the lane (target form, QA 0)
-struct score_lanes_kargs {
-    score_kargs a[fn::xchg::max_lanes];
+template <int N> struct score_lanes_kargs {
+    score_kargs a[N];
 };
 
-template <int B, int D>
+template <int B, int D, int N, bool F16 = false>
 __global__ void __launch_bounds__(score_threads<D>(), 1)
-score_lanes_kernel(const __grid_constant__ score_lanes_kargs p) {
-    score_body<B, D, 0, true>(p.a[blockIdx.y]);
+score_lanes_kernel(const __grid_constant__ score_lanes_kargs<N> p) {
+    score_body<B, D, 0, true, F16>(p.a[blockIdx.y]);
 }
 
 // ---- launch 2: select ----
@@ -919,11 +970,12 @@ __global__ void __launch_bounds__(sel_threads, 1) select_kernel(const select_kar
 }
 
 // FMS2 (build item 3, W3): the joint verify round's lanes in one launch, blockIdx.y the lane: select_kernel's CTA
-struct select_lanes_kargs {
-    select_kargs a[fn::xchg::max_lanes];
+template <int N> struct select_lanes_kargs {
+    select_kargs a[N];
 };
 
-__global__ void __launch_bounds__(sel_threads, 1) select_lanes_kernel(const __grid_constant__ select_lanes_kargs p) {
+template <int N>
+__global__ void __launch_bounds__(sel_threads, 1) select_lanes_kernel(const __grid_constant__ select_lanes_kargs<N> p) {
     extern __shared__ uint4 dyn[];
     sel_smem & s = *reinterpret_cast<sel_smem *>(dyn);
     const select_kargs & a = p.a[blockIdx.y];
@@ -973,19 +1025,33 @@ bool aligned16(const void * p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
 }
 
-template <int B, int D, int QA> bool launch_score(const score_grid & g, const score_kargs & k, cudaStream_t st) {
-    score_kernel<B, D, QA><<<g.ctas, g.warps * 32, 0, st>>>(k);
+template <int B, int D, int QA, bool F16 = false>
+bool launch_score(const score_grid & g, const score_kargs & k, cudaStream_t st) {
+    score_kernel<B, D, QA, F16><<<g.ctas, g.warps * 32, 0, st>>>(k);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-template <int B, int QA = 0> bool launch_score_b(const score_grid & g, const score_kargs & k, cudaStream_t st) {
+template <int B, int QA = 0>
+bool launch_score_b(const score_grid & g, const score_kargs & k, bool f16, cudaStream_t st) {
+    if (f16) {
+        switch (g.depth) {
+            case 4:
+                return launch_score<B, 4, QA, true>(g, k, st);
+            case 8:
+                return launch_score<B, 8, QA, true>(g, k, st);
+            case 16:
+                return launch_score<B, 16, QA, true>(g, k, st);
+            default:
+                return false;
+        }
+    }
     switch (g.depth) {
         case 4:
-            return launch_score<B, 4, QA>(g, k, st);
+            return launch_score<B, 4, QA, false>(g, k, st);
         case 8:
-            return launch_score<B, 8, QA>(g, k, st);
+            return launch_score<B, 8, QA, false>(g, k, st);
         case 16:
-            return launch_score<B, 16, QA>(g, k, st);
+            return launch_score<B, 16, QA, false>(g, k, st);
         default:
             return false;
     }
@@ -1023,6 +1089,11 @@ size_t summary_bytes(int32_t n_blocks) {
     return tiles * static_cast<size_t>(tile_u4) * 16;
 }
 
+size_t summary_bytes_f16(int32_t n_blocks, int32_t stride) {
+    const size_t tiles = (static_cast<size_t>(n_blocks) + tile_blocks - 1) / tile_blocks;
+    return tiles * static_cast<size_t>(stride) * static_cast<size_t>(tile_bytes_f16);
+}
+
 void invalidate_from(summary_index & idx, int32_t first) {
     if (first < idx.n_valid) {
         idx.n_valid = first < 0 ? 0 : first;
@@ -1039,33 +1110,43 @@ bool mark_updated(summary_index & idx, int32_t first, int32_t count) {
 
 bool summary_update(const update_args & a, void * stream) {
     if (stream == nullptr || a.keys == nullptr || a.k_norm == nullptr || a.summaries == nullptr || a.first < 0 ||
-        a.count < 1 || a.first + a.count > max_blocks || !aligned16(a.summaries)) {
+        a.count < 1 || a.first + a.count > max_blocks || !aligned16(a.summaries) ||
+        (a.ik != nullptr && (a.new_first < 0 || a.n_new < 0)) || (a.f16 && a.f16_stride < 1)) {
         return false;
     }
-    const update_kargs k = {a.keys,  a.k_norm,    a.summaries, a.first, a.count,  1.0f / static_cast<float>(ratio),
-                            0.0f,    fn::rms_eps, head_dim,    a.rope,  nullptr,  nullptr,
-                            0,       0,           nullptr,     0,       nullptr,  nullptr,
-                            a.rope_off, a.planes};
+    const int64_t kmask = (a.ik != nullptr || a.key_ring) ? int64_t(key_ring_mask) : ~int64_t(0);
+    const update_kargs k = { a.keys,    a.k_norm,  a.summaries, a.first,   a.count, 1.0f / static_cast<float>(ratio),
+                             0.0f,      fn::rms_eps, head_dim,  a.rope,    a.ik,    nullptr,
+                             a.new_first, a.ik != nullptr ? a.n_new : 0, nullptr, 0, nullptr, a.rope_off, a.planes,
+                             kmask,     a.f16_stride };
     const int warps = 4;
-    summary_update_kernel<<<(a.count + warps - 1) / warps, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(k);
+    if (a.f16) {
+        summary_update_kernel<true><<<(a.count + warps - 1) / warps, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(k);
+    } else {
+        summary_update_kernel<false><<<(a.count + warps - 1) / warps, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(k);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool summary_update(const round_update_args & a, void * stream) {
     if (stream == nullptr || a.keys == nullptr || a.k_norm == nullptr || a.summaries == nullptr ||
         !aligned16(a.summaries) || a.ik == nullptr || a.depth == nullptr || a.rows < 1 || a.rows > max_rows ||
-        a.max_cells < a.rows || a.max_cells > max_cells) {
+        a.max_cells < a.rows || a.max_cells > max_cells || (a.f16 && a.f16_stride < 1)) {
         return false;
     }
-    const update_kargs k = {a.keys, a.k_norm,    a.summaries, 0,      0,           1.0f / static_cast<float>(ratio),
-                            0.0f,   fn::rms_eps, head_dim,    a.rope, a.ik,        a.keys,
-                            0,      a.rows,      a.depth,     a.max_cells, a.shift, a.rope_off,
-                            0,      nullptr};
+    const update_kargs k = { a.keys, a.k_norm, a.summaries, 0,         0,          1.0f / static_cast<float>(ratio),
+                             0.0f,   fn::rms_eps, head_dim, a.rope,    a.ik,       a.keys,
+                             0,      a.rows,   a.depth,     a.max_cells, a.rope_off, 0, nullptr,
+                             int64_t(key_ring_mask), a.f16_stride };
     // the most warps any depth needs: the blocks rows cells can complete (one for rows <= 4, SP2: two at 5) pooled and
     // rows cells written
     const int warps = 4;
     const int n = (a.rows + ratio - 1) / ratio + a.rows;
-    summary_update_kernel<<<(n + warps - 1) / warps, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(k);
+    if (a.f16) {
+        summary_update_kernel<true><<<(n + warps - 1) / warps, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(k);
+    } else {
+        summary_update_kernel<false><<<(n + warps - 1) / warps, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(k);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -1073,24 +1154,40 @@ bool summary_update_lanes(int32_t lanes, const round_update_args * a, const int3
     if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || stream == nullptr) {
         return false;
     }
-    update_lanes_kargs p = {};
+    const bool f16 = a[0].f16;
+    update_lanes_kargs<fn::xchg::max_lanes> p = {};
     for (int32_t u = 0; u < lanes; ++u) {
         const round_update_args & x = a[u];
         if ((rows != nullptr && rows[u] == nullptr) || x.keys == nullptr || x.k_norm == nullptr ||
             x.summaries == nullptr || !aligned16(x.summaries) || x.ik == nullptr || x.depth == nullptr || x.rows < 1 ||
             x.rows > max_rows || (rows != nullptr && x.rows != max_rows) || x.max_cells < x.rows ||
-            x.max_cells > max_cells || x.shift != nullptr) {
+            x.max_cells > max_cells || x.f16 != f16 || (f16 && x.f16_stride < 1)) {
             return false;
         }
-        p.a[u] = {x.keys,   x.k_norm, x.summaries, 0,      0, 1.0f / static_cast<float>(ratio), 0.0f,    fn::rms_eps,
-                  head_dim, x.rope,   x.ik,        x.keys, 0, rows == nullptr ? x.rows : 0,     x.depth, x.max_cells,
-                  nullptr,  x.rope_off, 0, nullptr};
+        p.a[u] = { x.keys,   x.k_norm, x.summaries, 0,      0, 1.0f / static_cast<float>(ratio), 0.0f,    fn::rms_eps,
+                   head_dim, x.rope,   x.ik,        x.keys, 0, rows == nullptr ? x.rows : 0,     x.depth, x.max_cells,
+                   x.rope_off, 0, nullptr, int64_t(key_ring_mask), x.f16_stride };
         p.rows[u] = rows == nullptr ? nullptr : rows[u];
     }
     const int warps = 4;
     const int n = (max_rows + ratio - 1) / ratio + max_rows; // summary_update's grid at its most rows
-    summary_update_lanes_kernel<<<dim3((n + warps - 1) / warps, static_cast<uint32_t>(lanes)), warps * 32, 0,
-                                  static_cast<cudaStream_t>(stream)>>>(p);
+    const dim3         grid((n + warps - 1) / warps, static_cast<uint32_t>(lanes));
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (fn::xchg::lanes_cap(lanes) == fn::xchg::narrow_lanes) {  // F16P2b: F16P1's parameter bytes up to 4 lanes
+        constexpr int32_t                 n4 = fn::xchg::narrow_lanes;
+        update_lanes_kargs<n4>            q  = {};
+        std::copy_n(p.a, n4, q.a);
+        std::copy_n(p.rows, n4, q.rows);
+        if (f16) {
+            summary_update_lanes_kernel<n4, true><<<grid, warps * 32, 0, st>>>(q);
+        } else {
+            summary_update_lanes_kernel<n4, false><<<grid, warps * 32, 0, st>>>(q);
+        }
+    } else if (f16) {
+        summary_update_lanes_kernel<fn::xchg::max_lanes, true><<<grid, warps * 32, 0, st>>>(p);
+    } else {
+        summary_update_lanes_kernel<fn::xchg::max_lanes, false><<<grid, warps * 32, 0, st>>>(p);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -1146,8 +1243,8 @@ bool select(int32_t rows, const select_args & a, void * stream) {
     if (rows < 1 || rows > max_rows || (a.q_ahead != 0 && (a.q_ahead != 1 || rows != 1)) || stream == nullptr ||
         a.summaries == nullptr || a.q == nullptr || a.q_norm == nullptr || a.body == nullptr || a.offsets == nullptr ||
         a.ws.keys == nullptr || a.depth == nullptr || a.max_cells < rows || a.max_cells > max_cells ||
-        !aligned16(a.summaries) ||
-        !aligned16(a.q) || !aligned16(a.body) || !aligned16(a.offsets)) {
+        !aligned16(a.summaries) || !aligned16(a.q) || !aligned16(a.body) || !aligned16(a.offsets) ||
+        (a.f16 && a.f16_stride < 1)) {
         return false;
     }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
@@ -1168,23 +1265,24 @@ bool select(int32_t rows, const select_args & a, void * stream) {
                             a.ws.best2,
                             a.ws.lanes,
                             0u,
-                            a.rope_off};
+                            a.rope_off,
+                            a.f16_stride};
     bool ok = false;
     switch (rows) {
         case 1:
-            ok = a.q_ahead != 0 ? launch_score_b<1, 1>(g, sk, st) : launch_score_b<1>(g, sk, st);
+            ok = a.q_ahead != 0 ? launch_score_b<1, 1>(g, sk, a.f16, st) : launch_score_b<1>(g, sk, a.f16, st);
             break;
         case 2:
-            ok = launch_score_b<2>(g, sk, st);
+            ok = launch_score_b<2>(g, sk, a.f16, st);
             break;
         case 3:
-            ok = launch_score_b<3>(g, sk, st);
+            ok = launch_score_b<3>(g, sk, a.f16, st);
             break;
         case 4:
-            ok = launch_score_b<4>(g, sk, st);
+            ok = launch_score_b<4>(g, sk, a.f16, st);
             break;
         case 5:
-            ok = launch_score_b<5>(g, sk, st); // SP2
+            ok = launch_score_b<5>(g, sk, a.f16, st); // SP2
             break;
         default:
             break;
@@ -1214,22 +1312,35 @@ bool select(int32_t rows, const select_args & a, void * stream) {
 
 namespace {
 
-template <int B, int D>
-bool launch_score_lanes(const score_grid & g, int32_t lanes, const score_lanes_kargs & k, cudaStream_t st) {
-    score_lanes_kernel<B, D><<<dim3(g.ctas, lanes), g.warps * 32, 0, st>>>(k);
+template <int B, int D, int N, bool F16 = false>
+bool launch_score_lanes(const score_grid & g, int32_t lanes, const score_lanes_kargs<N> & k, cudaStream_t st) {
+    score_lanes_kernel<B, D, N, F16><<<dim3(g.ctas, lanes), g.warps * 32, 0, st>>>(k);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 // FMS13: the score launch at the round's rows B (2 .. max_rows) and depth D
-template <int B>
-bool launch_score_lanes_b(const score_grid & g, int32_t lanes, const score_lanes_kargs & k, cudaStream_t st) {
+template <int B, int N>
+bool launch_score_lanes_b(const score_grid & g, int32_t lanes, const score_lanes_kargs<N> & k, bool f16,
+                          cudaStream_t st) {
+    if (f16) {
+        switch (g.depth) {
+            case 4:
+                return launch_score_lanes<B, 4, N, true>(g, lanes, k, st);
+            case 8:
+                return launch_score_lanes<B, 8, N, true>(g, lanes, k, st);
+            case 16:
+                return launch_score_lanes<B, 16, N, true>(g, lanes, k, st);
+            default:
+                return false;
+        }
+    }
     switch (g.depth) {
         case 4:
-            return launch_score_lanes<B, 4>(g, lanes, k, st);
+            return launch_score_lanes<B, 4, N, false>(g, lanes, k, st);
         case 8:
-            return launch_score_lanes<B, 8>(g, lanes, k, st);
+            return launch_score_lanes<B, 8, N, false>(g, lanes, k, st);
         case 16:
-            return launch_score_lanes<B, 16>(g, lanes, k, st);
+            return launch_score_lanes<B, 16, N, false>(g, lanes, k, st);
         default:
             return false;
     }
@@ -1240,7 +1351,7 @@ bool select_args_ok(int32_t rows, const select_args & a) {
            a.summaries != nullptr && a.q != nullptr && a.q_norm != nullptr && a.body != nullptr &&
            a.offsets != nullptr && a.ws.keys != nullptr && a.depth != nullptr && a.max_cells >= rows &&
            a.max_cells <= max_cells && aligned16(a.summaries) && aligned16(a.q) && aligned16(a.body) &&
-           aligned16(a.offsets);
+           aligned16(a.offsets) && (!a.f16 || a.f16_stride >= 1);
 }
 
 } // namespace
@@ -1264,22 +1375,17 @@ score_grid grid_lanes(int32_t rows, int32_t depth, int32_t lanes, int32_t test_d
     return g;
 }
 
-bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * stream, int32_t test_depth) {
-    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > max_rows || stream == nullptr ||
-        (test_depth != 0 && test_depth != 4 && test_depth != 8 && test_depth != 16)) {
-        return false;
-    }
-    int32_t deepest = 0;
-    for (int32_t u = 0; u < lanes; ++u) {
-        if (!select_args_ok(rows, a[u]) || a[u].q_ahead != 0) {
-            return false;
-        }
-        deepest = std::max(deepest, a[u].max_cells - rows);
-    }
+namespace {
+
+// F16P2b: select_lanes' launches with N lane slots (fn::xchg::lanes_cap)
+template <int N>
+bool select_lanes_n(int32_t lanes, int32_t rows, int32_t deepest, const select_args * a, void * stream,
+                    int32_t test_depth) {
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const score_grid   g  = grid_lanes(rows, deepest, lanes, test_depth);
-    score_lanes_kargs sk = {};
-    select_lanes_kargs k = {};
+    score_lanes_kargs<N>  sk = {};
+    select_lanes_kargs<N> k  = {};
+    const bool f16 = a[0].f16;
     for (int32_t u = 0; u < lanes; ++u) {
         const select_args & x = a[u];
         sk.a[u] = {reinterpret_cast<const uint4 *>(x.summaries),
@@ -1296,42 +1402,64 @@ bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * str
                    x.ws.best2,
                    x.ws.lanes,
                    0u,
-                   x.rope_off};
+                   x.rope_off,
+                   x.f16_stride};
         k.a[u]                = { x.ws.keys, x.ws.best1, x.ws.best2, x.ws.lanes,  x.ws.error, x.ws.stats,
                                   x.body,    x.offsets,  x.depth,    x.max_cells, rows };
     }
     bool ok = false;
     switch (rows) {
         case 2:
-            ok = launch_score_lanes_b<2>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<2, N>(g, lanes, sk, f16, st);
             break;
         case 3:
-            ok = launch_score_lanes_b<3>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<3, N>(g, lanes, sk, f16, st);
             break;
         case 4:
-            ok = launch_score_lanes_b<4>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<4, N>(g, lanes, sk, f16, st);
             break;
         default:
-            ok = launch_score_lanes_b<max_rows>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<max_rows, N>(g, lanes, sk, f16, st);
             break;
     }
     if (!ok) {
         return false;
     }
-    static std::atomic<uint32_t> smem_done{0u}; // select()'s opt-in, for this kernel (once a device)
+    static std::atomic<uint32_t> smem_done{0u}; // select()'s opt-in, for this kernel (once a device; per N)
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         return false;
     }
     if ((smem_done.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
-        if (cudaFuncSetAttribute(select_lanes_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        if (cudaFuncSetAttribute(select_lanes_kernel<N>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
             return false;
         }
         smem_done.fetch_or(1u << dev, std::memory_order_release);
     }
-    select_lanes_kernel<<<dim3(rows, lanes), sel_threads, sizeof(sel_smem), st>>>(k);
+    select_lanes_kernel<N><<<dim3(rows, lanes), sel_threads, sizeof(sel_smem), st>>>(k);
     return cudaPeekAtLastError() == cudaSuccess;
+}
+
+
+}  // namespace
+
+bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * stream, int32_t test_depth) {
+    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > max_rows || stream == nullptr ||
+        (test_depth != 0 && test_depth != 4 && test_depth != 8 && test_depth != 16)) {
+        return false;
+    }
+    int32_t deepest = 0;
+    for (int32_t u = 0; u < lanes; ++u) {
+        if (!select_args_ok(rows, a[u]) || a[u].q_ahead != 0 || a[u].f16 != a[0].f16) {
+            return false;
+        }
+        deepest = std::max(deepest, a[u].max_cells - rows);
+    }
+    if (fn::xchg::lanes_cap(lanes) == fn::xchg::narrow_lanes) {
+        return select_lanes_n<fn::xchg::narrow_lanes>(lanes, rows, deepest, a, stream, test_depth);
+    }
+    return select_lanes_n<fn::xchg::max_lanes>(lanes, rows, deepest, a, stream, test_depth);
 }
 
 bool fast_math_oracle(int32_t op, const float * x, const float * y, float * out, int32_t n, void * stream) {
@@ -1352,20 +1480,22 @@ bool fast_math_oracle(int32_t op, const float * x, const float * y, float * out,
 namespace fn::qsa {
 namespace {
 
-// a warp a new cell: its 128 raw keys rounded to BF16 at cell pos0 + i (summary_update_kernel's store)
-__global__ void __launch_bounds__(128) prompt_keys_kernel(int32_t       rows,
-                                                          int32_t       pos0,
-                                                          const float * ik,
-                                                          uint16_t *    keys) {
+// KVM1: 1 warp writing only trailing [t0, t0 + nt) (nt in 1..3) into ring[(cell & ring_mask) * head_dim]
+__global__ void __launch_bounds__(32) prompt_tail_keys_kernel(int32_t       t0,
+                                                              int32_t       nt,
+                                                              int32_t       pos0,
+                                                              const float * ik,
+                                                              uint16_t *    ring,
+                                                              int32_t       ring_mask) {
     const int32_t lane = threadIdx.x & 31;
-    const int32_t i    = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (i >= rows) {
-        return;
-    }
+    for (int32_t i = 0; i < nt; ++i) {
+        const int32_t cell = t0 + i;
+        const int32_t src  = cell - pos0;
+        const int32_t slot = cell & ring_mask;
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-        keys[(static_cast<int64_t>(pos0) + i) * head_dim + m * 32 + lane] =
-            bf16_rn(ik[int64_t(i) * head_dim + m * 32 + lane]);
+        for (int m = 0; m < 4; ++m) {
+            ring[slot * head_dim + m * 32 + lane] = bf16_rn(ik[int64_t(src) * head_dim + m * 32 + lane]);
+        }
     }
 }
 
@@ -1444,6 +1574,7 @@ __device__ __forceinline__ void sc_merge(uint32_t & k1, uint32_t & i1, uint32_t 
     sc_push(k1, i1, k2, i2, pk2, pi2);
 }
 
+template <bool F16 = false>
 __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t          rows,
                                                                  int32_t          pos0,
                                                                  int32_t          tiles,
@@ -1453,10 +1584,11 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
                                                                  uint32_t *       keys,
                                                                  uint32_t *       best1,
                                                                  uint32_t *       best2,
-                                                                 uint16_t *       lanes) {
+                                                                 uint16_t *       lanes,
+                                                                 int32_t          f16_stride = 1) {
     __shared__ __align__(16) uint16_t kh[tile_blocks * sc_stride];
-    __shared__ float                  bmax[8][tile_blocks];
-    __shared__ float                  ks[tile_blocks];
+    __shared__ float                  bmax[F16 ? 1 : 8][tile_blocks];
+    __shared__ float                  ks[F16 ? 1 : tile_blocks];
     const int32_t tid = static_cast<int32_t>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
     const int32_t qp = (lane >> 2) & 3;
     const int32_t ra = (lane & 3) | ((lane >> 2) & 4);  // the lane's A row / B column in its quadpair's 8
@@ -1485,45 +1617,59 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
         qsc[rh]         = row < rows ? qs[(int64_t(r_grp) + 4 * warp) * n_idx_head + m] : 0.0f;
     }
     const bool    row_on = row < rows && n_vis > top_blocks;
-    // the staging role: block lb = lane of the tile, chunks 4 warp .. 4 warp + 3 (dims 16 warp .. + 15)
-    float4        st[4];
+    // the staging role: block lb = lane of the tile; F32: 4 chunks/warp, FP16: 2 uint4 chunks/warp
+    float4        st[F16 ? 1 : 4];
+    uint4         st16[F16 ? 2 : 1];
     const auto    fetch = [&](int32_t tile) {
+        if constexpr (F16) {
+            const int64_t base = int64_t(tile) * f16_stride * tile_u4_f16;
+            st16[0]            = __ldcs(summaries + base + (2 * warp) * chunk_u4 + lane);
+            st16[1]            = __ldcs(summaries + base + (2 * warp + 1) * chunk_u4 + lane);
+        } else {
 #pragma unroll
-        for (int32_t i = 0; i < 4; ++i) {
-            const uint4 u = __ldcs(summaries + int64_t(tile) * tile_u4 + (4 * warp + i) * chunk_u4 + lane);
-            st[i]         = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z),
-                                        __uint_as_float(u.w));
+            for (int32_t i = 0; i < 4; ++i) {
+                const uint4 u = __ldcs(summaries + int64_t(tile) * tile_u4 + (4 * warp + i) * chunk_u4 + lane);
+                st[i]         = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z),
+                                            __uint_as_float(u.w));
+            }
         }
     };
     if (t0 < t1) {
         fetch(t0);
     }
     for (int32_t tile = t0; tile < t1; ++tile) {
-        float m = 0.0f;
+        if constexpr (F16) {
+            __syncthreads();  // every warp's products of the previous tile are done with kh
+            *reinterpret_cast<uint4 *>(kh + lane * sc_stride + 16 * warp)     = st16[0];
+            *reinterpret_cast<uint4 *>(kh + lane * sc_stride + 16 * warp + 8) = st16[1];
+            __syncthreads();
+        } else {
+            float m = 0.0f;
 #pragma unroll
-        for (int32_t i = 0; i < 4; ++i) {
-            m = fmaxf(m, fmaxf(fmaxf(fabsf(st[i].x), fabsf(st[i].y)), fmaxf(fabsf(st[i].z), fabsf(st[i].w))));
-        }
-        bmax[warp][lane] = m;
-        __syncthreads();  // also: every warp's products of the previous tile are done with kh and ks
-        float bm = bmax[0][lane];
+            for (int32_t i = 0; i < 4; ++i) {
+                m = fmaxf(m, fmaxf(fmaxf(fabsf(st[i].x), fabsf(st[i].y)), fmaxf(fabsf(st[i].z), fabsf(st[i].w))));
+            }
+            bmax[warp][lane] = m;
+            __syncthreads();  // also: every warp's products of the previous tile are done with kh and ks
+            float bm = bmax[0][lane];
 #pragma unroll
-        for (int32_t w = 1; w < 8; ++w) {
-            bm = fmaxf(bm, bmax[w][lane]);
+            for (int32_t w = 1; w < 8; ++w) {
+                bm = fmaxf(bm, bmax[w][lane]);
+            }
+            const int32_t e  = fn::tc::range_exp(bm);
+            const float   sc = fn::tc::pow2(e);
+            uint4         h[2];
+            h[0] = make_uint4(fn::tc::pack2(st[0].x * sc, st[0].y * sc), fn::tc::pack2(st[0].z * sc, st[0].w * sc),
+                              fn::tc::pack2(st[1].x * sc, st[1].y * sc), fn::tc::pack2(st[1].z * sc, st[1].w * sc));
+            h[1] = make_uint4(fn::tc::pack2(st[2].x * sc, st[2].y * sc), fn::tc::pack2(st[2].z * sc, st[2].w * sc),
+                              fn::tc::pack2(st[3].x * sc, st[3].y * sc), fn::tc::pack2(st[3].z * sc, st[3].w * sc));
+            *reinterpret_cast<uint4 *>(kh + lane * sc_stride + 16 * warp)     = h[0];
+            *reinterpret_cast<uint4 *>(kh + lane * sc_stride + 16 * warp + 8) = h[1];
+            if (warp == 0) {
+                ks[lane] = fn::tc::pow2(-e);
+            }
+            __syncthreads();
         }
-        const int32_t e  = fn::tc::range_exp(bm);
-        const float   sc = fn::tc::pow2(e);
-        uint4         h[2];
-        h[0] = make_uint4(fn::tc::pack2(st[0].x * sc, st[0].y * sc), fn::tc::pack2(st[0].z * sc, st[0].w * sc),
-                          fn::tc::pack2(st[1].x * sc, st[1].y * sc), fn::tc::pack2(st[1].z * sc, st[1].w * sc));
-        h[1] = make_uint4(fn::tc::pack2(st[2].x * sc, st[2].y * sc), fn::tc::pack2(st[2].z * sc, st[2].w * sc),
-                          fn::tc::pack2(st[3].x * sc, st[3].y * sc), fn::tc::pack2(st[3].z * sc, st[3].w * sc));
-        *reinterpret_cast<uint4 *>(kh + lane * sc_stride + 16 * warp)     = h[0];
-        *reinterpret_cast<uint4 *>(kh + lane * sc_stride + 16 * warp + 8) = h[1];
-        if (warp == 0) {
-            ks[lane] = fn::tc::pow2(-e);
-        }
-        __syncthreads();
         if (tile + 1 < t1) {
             fetch(tile + 1);  // in flight under the products
         }
@@ -1553,9 +1699,9 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
             for (int32_t c = 0; c < 4; ++c) {
                 const int32_t i   = (c & 1) | ((c & 2) << 1);  // accumulators 0, 1, 4, 5 (rh 0); + 2: rh 1
                 const int32_t col = 16 * ni + 8 * (qp >> 1) + cc + i;
-                const float   kb  = ks[col];
-                const float   r0  = relu((acc[ni][i] * qsc[0]) * kb);
-                const float   r2  = relu((acc[ni][i + 2] * qsc[1]) * kb);
+                const float   kb  = F16 ? 1.0f : ks[F16 ? 0 : col];
+                const float   r0  = F16 ? relu(acc[ni][i] * qsc[0]) : relu((acc[ni][i] * qsc[0]) * kb);
+                const float   r2  = F16 ? relu(acc[ni][i + 2] * qsc[1]) : relu((acc[ni][i + 2] * qsc[1]) * kb);
                 const float   p0  = __shfl_xor_sync(0xffffffffu, r0, 1);
                 const float   p2  = __shfl_xor_sync(0xffffffffu, r2, 1);
                 const float   s   = (lane & 1) ? ((p0 + r0) + p2) + r2 : ((r0 + p0) + r2) + p2;
@@ -1617,12 +1763,23 @@ prompt_ws prompt_carve(void * base, int32_t /*max_cells*/) {
     return w;
 }
 
-bool qsp_keys(int32_t rows, int32_t pos0, const float * ik, uint16_t * keys, int32_t max_cells, void * stream) {
-    if (rows < 1 || rows > prompt_max_rows || pos0 < 0 || pos0 + rows > max_cells || max_cells > fn::qsa::max_cells ||
-        ik == nullptr || keys == nullptr || stream == nullptr) {
+bool qsp_tail_keys(int32_t       rows,
+                   int32_t       pos0,
+                   const float * ik,
+                   uint16_t *    ring,
+                   int32_t       ring_mask,
+                   void *        stream) {
+    if (rows < 1 || rows > prompt_max_rows || pos0 < 0 || pos0 + rows > fn::qsa::max_cells || ik == nullptr ||
+        ring == nullptr || ring_mask != key_ring_mask || stream == nullptr) {
         return false;
     }
-    prompt_keys_kernel<<<(rows + 3) / 4, 128, 0, static_cast<cudaStream_t>(stream)>>>(rows, pos0, ik, keys);
+    const int32_t end = pos0 + rows;
+    const int32_t t0  = std::max(pos0, ratio * (end / ratio));
+    const int32_t nt  = end - t0;
+    if (nt <= 0) {
+        return true;
+    }
+    prompt_tail_keys_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(t0, nt, pos0, ik, ring, ring_mask);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -1630,7 +1787,7 @@ bool qsp_select(const qsp_index_args & a, void * stream) {
     if (a.rows < 1 || a.rows > prompt_max_rows || a.pos0 < 0 || a.pos0 + a.rows > a.max_cells ||
         a.max_cells > max_cells || stream == nullptr || a.summaries == nullptr || a.iq == nullptr ||
         a.q_norm == nullptr || a.body == nullptr || a.offsets == nullptr || a.ws.keys == nullptr ||
-        !aligned16(a.summaries) || !aligned16(a.body)) {
+        !aligned16(a.summaries) || !aligned16(a.body) || (a.f16 && a.f16_stride < 1)) {
         return false;
     }
     cudaStream_t st  = static_cast<cudaStream_t>(stream);
@@ -1653,9 +1810,15 @@ bool qsp_select(const qsp_index_args & a, void * stream) {
             a.planes != nullptr ? a.planes + int64_t(r0) * 4 : nullptr);
         if ((pos + n) / ratio > top_blocks && tiles > 0) {
             const dim3 grid((n + sc_rows - 1) / sc_rows, (tiles + sc_tpc - 1) / sc_tpc);
-            prompt_score_tc_kernel<<<grid, 256, 0, st>>>(n, pos, tiles, reinterpret_cast<const uint4 *>(a.summaries),
-                                                         a.ws.q16, a.ws.qs, a.ws.keys, a.ws.best1, a.ws.best2,
-                                                         a.ws.lanes);
+            if (a.f16) {
+                prompt_score_tc_kernel<true><<<grid, 256, 0, st>>>(
+                    n, pos, tiles, reinterpret_cast<const uint4 *>(a.summaries), a.ws.q16, a.ws.qs, a.ws.keys,
+                    a.ws.best1, a.ws.best2, a.ws.lanes, a.f16_stride);
+            } else {
+                prompt_score_tc_kernel<false><<<grid, 256, 0, st>>>(
+                    n, pos, tiles, reinterpret_cast<const uint4 *>(a.summaries), a.ws.q16, a.ws.qs, a.ws.keys,
+                    a.ws.best1, a.ws.best2, a.ws.lanes, 1);
+            }
         }
         set_int_kernel<<<1, 1, 0, st>>>(a.ws.depth + s, pos);
         const select_kargs k = { a.ws.keys,

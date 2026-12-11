@@ -289,8 +289,8 @@ int run_limits(const std::string & images_dir) {
         std::printf("limit %-36s -> %-45s %s\n", k.name.c_str(), status_text(s), ok ? "PASS" : "FAIL");
         fails += !ok;
     }
-    const bool cnt = check_count(8, def) == status::ok && check_count(9, def) == status::too_many_images;
-    std::printf("limit %-36s -> 8 ok, 9 %-38s %s\n", "image count", status_text(check_count(9, def)),
+    const bool cnt = check_count(16, def) == status::ok && check_count(17, def) == status::too_many_images;
+    std::printf("limit %-36s -> 16 ok, 17 %-36s %s\n", "image count", status_text(check_count(17, def)),
                 cnt ? "PASS" : "FAIL");
     fails += !cnt;
 

@@ -535,33 +535,38 @@ struct down_lane_karg {
     uint32_t * peer;
 };
 
-struct down_lanes_kargs {
-    down_lane_karg s[max_lanes];
+// F16P2b: N lane slots (fn::xchg::lanes_cap of the launch's L; the host fills max_lanes and launches N)
+template <int N> struct down_lanes_kargs_n {
+    down_lane_karg s[N];
     int32_t peer_half;  // the half the peer rows hold
     uint32_t * x16_err; // FMS2 item 7: non-null, the peer rows take FP16 halves (x16_bits) and this the range flag
 };
+using down_lanes_kargs = down_lanes_kargs_n<max_lanes>;
 
 // FMU2 (build item 1, experts.h down_lanes): a joint round's lanes in one launch, the resident walk at B = 5 (TTTS3
 // item 4: the routed format's codec's walk and threads, as down_kernel's: fixed at 544, or strided at 512 for Q8_0). Block i runs lane k = i / NB on its arguments p.s[k] (read in place: __grid_constant__) and, in it, the lone
-// launch's blocks vb = L (i % NB) .. L (i % NB) + L - 1 (L = 72 / NB, the lanes) in turn: each vb's output rows (n0 =
+// launch's blocks vb = 72 j / NB .. 72 (j + 1) / NB - 1 (j = i % NB) in turn. F16P2: L lanes on NB = floor(72 / L)
+// blocks each, L NB blocks in all (70 at L = 5 and 7), so a block runs L or more vbs (L = 2, 3, 4, 6, 8: exactly L, as
+// before): each vb's output rows (n0 =
 // 2560 vb / 72, R 35 or 36), walk, shared item and weighted sum are down_kernel's, after one staging of the lane's GLU
 // slots, so the lane's out is bitwise its own down launch's (which block runs an item changes no result). A barrier
 // ends each vb before the next one's items write the partials.
-template <fmt F, fmt FS, int B, int DEPTH, int NB>
+template <fmt F, fmt FS, int B, int DEPTH, int L>
 __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
-    const __grid_constant__ down_lanes_kargs p) {
+    const __grid_constant__ down_lanes_kargs_n<fn::xchg::lanes_cap(L)> p) {
     constexpr int32_t NT = dn_codec<F>::threads;
-    constexpr int32_t L = n_sm / NB;
-    static_assert(L * NB == n_sm && L >= 2 && L <= max_lanes, "the lanes share the 72 blocks evenly");
+    constexpr int32_t NB = n_sm / L;
+    static_assert(L >= 2 && L <= max_lanes && NB >= 1 && L * NB <= n_sm, "the lanes' blocks fit the 72");
     constexpr int32_t C = cap_of(B);
     const int32_t ln = static_cast<int32_t>(blockIdx.x) / NB;
     const down_lane_karg & l = p.s[ln];
     const down_args & a = l.a;
-    const int32_t vb0 = (static_cast<int32_t>(blockIdx.x) - ln * NB) * L;
+    const int32_t jb  = static_cast<int32_t>(blockIdx.x) - ln * NB;
+    const int32_t vb0 = n_sm * jb / NB, n_vb = n_sm * (jb + 1) / NB - vb0;
     extern __shared__ uint4 smem_u4[];
     dn_smem<C> & s = *reinterpret_cast<dn_smem<C> *>(smem_u4);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
-    const uint32_t mz = gridDim.x == n_sm ? 0u : ~0u;
+    const uint32_t mz = gridDim.x == L * NB ? 0u : ~0u;
 
     // the GLU slots, codes then scales (down_kernel's staging)
     constexpr int32_t n_stage = (n_used + 1) * B;
@@ -602,7 +607,7 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
         // FMS2 item 6: the peer's chunks as zeros, so its receive does not wait out the poll (the status fails the
         // round)
 #pragma unroll 1
-        for (int32_t v = 0; l.peer != nullptr && v < L; ++v) {
+        for (int32_t v = 0; l.peer != nullptr && v < n_vb; ++v) {
             const int32_t vb = vb0 + v;
             const int32_t n0 = static_cast<int32_t>((int64_t(D) * vb) / n_sm);
             const int32_t R = static_cast<int32_t>((int64_t(D) * (vb + 1)) / n_sm) - n0;
@@ -630,7 +635,7 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
         stage_lane_slots<F, FS, B, C, NT, n_raw_per, n_c16, n_raw16>(s, raw_v, m, tid);
     }
 #pragma unroll 1
-    for (int32_t v = 0; v < L; ++v) {
+    for (int32_t v = 0; v < n_vb; ++v) {
         const int32_t vb = vb0 + v;
         const int32_t n0 = static_cast<int32_t>((int64_t(D) * vb) / n_sm);
         const int32_t R = static_cast<int32_t>((int64_t(D) * (vb + 1)) / n_sm) - n0;
@@ -1246,17 +1251,30 @@ bool gate_up_lanes(fmt                        f,
         }
     }
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    switch (f) {  // the routed format's family body
-        case fmt::iq3_xxs:
-        case fmt::iq3_s:
-            return detail::gate_up_lanes_iq3(f, fg, fu, lanes, rows, a, st);
-        case fmt::q4_k:
-            return detail::gate_up_lanes_q4_k(f, fg, fu, lanes, rows, a, st);
-        case fmt::q5_k:
-            return detail::gate_up_lanes_q5_k(f, fg, fu, lanes, rows, a, st);
-        default:
-            return detail::gate_up_lanes_iq2(f, fg, fu, lanes, rows, a, st);
+    const auto launch = [&](int32_t n, const gate_up_lanes_args & g) {
+        switch (f) {  // the routed format's family body
+            case fmt::iq3_xxs:
+            case fmt::iq3_s:
+                return detail::gate_up_lanes_iq3(f, fg, fu, n, rows, g, st);
+            case fmt::q4_k:
+                return detail::gate_up_lanes_q4_k(f, fg, fu, n, rows, g, st);
+            case fmt::q5_k:
+                return detail::gate_up_lanes_q5_k(f, fg, fu, n, rows, g, st);
+            default:
+                return detail::gate_up_lanes_iq2(f, fg, fu, n, rows, g, st);
+        }
+    };
+    if (lanes <= gu_lanes_launch) {
+        return launch(lanes, a);
     }
+    // F16P2: 5 .. 8 lanes as two launches of ceil and floor of lanes / 2 (a lane's units over 72 / n blocks stay one
+    // warp's list only up to four lanes, experts_gu.cuh gu_list_ok); each lane's units are its own in either form
+    const int32_t n0 = (lanes + 1) / 2;
+    gate_up_lanes_args h[2];
+    for (int32_t k = 0; k < lanes; ++k) {
+        h[k < n0 ? 0 : 1].s[k < n0 ? k : k - n0] = a.s[k];
+    }
+    return launch(n0, h[0]) && launch(lanes - n0, h[1]);
 }
 
 bool gate_up(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & in, void * stream) {
@@ -1389,26 +1407,39 @@ bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream) {
 
 namespace {
 
-template <fmt F, fmt FS, int B, int NB> bool launch_down_lanes(const down_lanes_kargs & a, cudaStream_t st) {
+template <fmt F, fmt FS, int B, int L> bool launch_down_lanes(const down_lanes_kargs & a, cudaStream_t st) {
     constexpr int32_t            depth = dn_codec<F>::depth;
     constexpr int32_t smem = static_cast<int32_t>(sizeof(dn_smem<cap_of(B)>));
     static std::atomic<uint32_t> attr_done{0u};
-    if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(down_kernel_lanes<F, FS, B, depth, NB>),
+    if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(down_kernel_lanes<F, FS, B, depth, L>),
                                 smem)) {
         return false;
     }
-    down_kernel_lanes<F, FS, B, depth, NB><<<n_sm, dn_codec<F>::threads, smem, st>>>(a);
+    // F16P2b: F16P1's parameter bytes up to 4 lanes
+    down_lanes_kargs_n<fn::xchg::lanes_cap(L)> p = {};
+    std::copy_n(a.s, L, p.s);
+    p.peer_half = a.peer_half;
+    p.x16_err   = a.x16_err;
+    down_kernel_lanes<F, FS, B, depth, L><<<L * (n_sm / L), dn_codec<F>::threads, smem, st>>>(p);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 template <fmt F, fmt FS, int B> bool down_lanes_b(int32_t lanes, const down_lanes_kargs & a, cudaStream_t st) {
     switch (lanes) {
         case 2:
-            return launch_down_lanes<F, FS, B, n_sm / 2>(a, st);
+            return launch_down_lanes<F, FS, B, 2>(a, st);
         case 3:
-            return launch_down_lanes<F, FS, B, n_sm / 3>(a, st);
+            return launch_down_lanes<F, FS, B, 3>(a, st);
         case 4:
-            return launch_down_lanes<F, FS, B, n_sm / 4>(a, st);
+            return launch_down_lanes<F, FS, B, 4>(a, st);
+        case 5:
+            return launch_down_lanes<F, FS, B, 5>(a, st);
+        case 6:
+            return launch_down_lanes<F, FS, B, 6>(a, st);
+        case 7:
+            return launch_down_lanes<F, FS, B, 7>(a, st);
+        case 8:
+            return launch_down_lanes<F, FS, B, 8>(a, st);
         default:
             return false;
     }

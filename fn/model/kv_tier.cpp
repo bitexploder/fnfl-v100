@@ -19,9 +19,6 @@ namespace {
 namespace tier = fn::qsa::tier;
 
 constexpr int64_t cell_bytes = int64_t(tier::cell_values) * 2;
-constexpr int64_t key_cell_bytes = int64_t(fn::qsa::head_dim) * 2; // ME6: a cell's raw index key, BF16
-static_assert(kv_tier::prompt_key_cells == prefill_stage_rows + fn::qsa::ratio, "ME6: a chunk and its first block");
-static_assert(kv_tier::key_slots == n_index_owned + 1, "ME6: the owned target layers and the draft");
 
 bool fail(std::string & err, const std::string & what) {
     err = "KV tier: " + what;
@@ -80,10 +77,6 @@ uint16_t * cells_at(uint16_t * base, int64_t cell) {
     return reinterpret_cast<uint16_t *>(reinterpret_cast<uintptr_t>(base) + uintptr_t(cell * cell_bytes));
 }
 
-uint16_t * key_cells_at(uint16_t * base, int64_t cell) {
-    return reinterpret_cast<uint16_t *>(reinterpret_cast<uintptr_t>(base) + uintptr_t(cell * key_cell_bytes));
-}
-
 // the launches read the history by the host pointer (UVA: a mapped pinned allocation has one address)
 bool mapped_same(void * h, std::string & err) {
     void * d = nullptr;
@@ -101,17 +94,6 @@ int64_t kv_tier::arena_cells(int32_t window, int64_t n_cells) {
 
 int64_t kv_tier::table_bytes() {
     return tables_end;
-}
-
-int64_t kv_tier::key_arena_cells(int32_t window) {
-    return std::max(int64_t(key_slots) * window, int64_t(prompt_key_cells));
-}
-
-int32_t kv_tier::key_slot(int32_t c, int32_t a) {
-    if (a == draft_attn) {
-        return key_draft;
-    }
-    return a < 0 || a >= draft_attn || a % 2 != c ? -1 : a / 2;
 }
 
 bool kv_tier::init(const model & m, int32_t window, std::string & err, void * const * streams) {
@@ -149,28 +131,6 @@ bool kv_tier::init(const model & m, int32_t window, std::string & err, void * co
                 if (!mapped_same(k.host_k[a], err) || !mapped_same(k.host_v[a], err)) {
                     return false;
                 }
-                // ME6: the layer's index keys, where this card holds them
-                const int32_t j = key_slot(c, a);
-                if (j < 0) {
-                    continue;
-                }
-                const char * kcls = a == draft_attn ? "draft index keys (ME6)" : "target index keys (ME6)";
-                k.host_keys[j] = reinterpret_cast<uint16_t *>(class_ptr(m, kcls, L + " keys", c, bytes, err));
-                if (k.host_keys[j] == nullptr) {
-                    return false;
-                }
-                if (bytes / key_cell_bytes != n_cells_) {
-                    return fail(err, L + " keys: " + std::to_string(bytes / key_cell_bytes) +
-                                     " cells, not the slot's " + std::to_string(n_cells_));
-                }
-                if (!mapped_same(k.host_keys[j], err)) {
-                    return false;
-                }
-            }
-            k.key_arena = reinterpret_cast<uint16_t *>(
-                class_ptr(m, "index key windows (ME6)", "key arena", c, bytes, err));
-            if (k.key_arena == nullptr || bytes < key_arena_cells(w_) * key_cell_bytes) {
-                return k.key_arena == nullptr ? false : fail(err, "the key arena is smaller than its cells");
             }
             k.k_arena = reinterpret_cast<uint16_t *>(class_ptr(m, "KV tier (ME1)", "K arena", c, bytes, err));
             if (k.k_arena == nullptr || bytes < arena_cells(w_, n_cells_) * cell_bytes) {
@@ -209,16 +169,6 @@ uint16_t * kv_tier::v(int32_t c, int32_t a) const {
     return cells_at(cards_[c].v_arena, int64_t(a) * w_ - (graph_ ? 0 : lo_));
 }
 
-uint16_t * kv_tier::keys(int32_t c, int32_t a) const {
-    const int32_t j = key_slot(c, a);
-    return j < 0 ? nullptr : key_cells_at(cards_[c].key_arena, int64_t(j) * w_ - (graph_ ? 0 : lo_));
-}
-
-uint16_t * kv_tier::host_keys(int32_t c, int32_t a) const {
-    const int32_t j = key_slot(c, a);
-    return j < 0 ? nullptr : cards_[c].host_keys[j];
-}
-
 bool kv_tier::copy_window(bool to_host, int64_t first, int64_t last, void * stream, std::string & err) {
     last = std::min(last, std::min(lo_ + w_, n_cells_));
     first = std::max(first, lo_);
@@ -241,17 +191,6 @@ bool kv_tier::copy_window(bool to_host, int64_t first, int64_t last, void * stre
                     }
                 }
             }
-            // ME6: the card's key slots, in the same window
-            for (int32_t j = 0; j < key_slots; ++j) {
-                uint16_t * h = key_cells_at(cards_[c].host_keys[j], first);
-                uint16_t * d = key_cells_at(cards_[c].key_arena, int64_t(j) * w_ + first - lo_);
-                const size_t nk = size_t((last - first) * key_cell_bytes);
-                if (!cuda_ok(to_host ? cudaMemcpyAsync(h, d, nk, cudaMemcpyDeviceToHost, s)
-                                     : cudaMemcpyAsync(d, h, nk, cudaMemcpyHostToDevice, s),
-                             to_host ? "key window to host" : "host to key window", err)) {
-                    return false;
-                }
-            }
 
             return true;
         })) {
@@ -259,7 +198,6 @@ bool kv_tier::copy_window(bool to_host, int64_t first, int64_t last, void * stre
         }
     }
     (to_host ? n_.flush_bytes : n_.load_bytes) += int64_t(n) * 2 * 2 * n_attn;
-    (to_host ? n_.key_flush_bytes : n_.key_load_bytes) += (last - first) * key_cell_bytes * key_slots * 2;
     return true;
 }
 
@@ -356,10 +294,6 @@ bool kv_tier::prompt(void * stream, std::string & err) {
         ++n_.flushes;
     }
     decode_ = false;
-    for (card & k : cards_) { // ME6: no keys staged yet in this prompt
-        k.key_s0 = -1;
-        k.key_a = -1;
-    }
     return true;
 }
 
@@ -400,55 +334,6 @@ bool kv_tier::write_back(int32_t c, int32_t a, int64_t first, int64_t n, void * 
             return false;
         }
         n_.write_back_bytes += 2 * int64_t(b);
-        return true;
-    });
-}
-
-bool kv_tier::stage_keys(int32_t c, int32_t a, int64_t start, int64_t rows, void * stream, std::string & err) {
-    return on_device(device_[c], err, [&] {
-        const int32_t j = key_slot(c, a);
-        const int64_t s0 = start / fn::qsa::ratio * fn::qsa::ratio;
-        if (decode_ || j < 0 || start < 0 || rows < 1 || start + rows > n_cells_ ||
-            start - s0 + rows > key_arena_cells(w_)) {
-            return fail(err, "key staging outside a prompt or beyond the key arena");
-        }
-        card & k = cards_[c];
-        k.key_s0 = s0;
-        k.key_a = a;
-        k.key_end = start + rows;
-        if (start == s0) {
-            return true;
-        }
-        const size_t n = size_t((start - s0) * key_cell_bytes);
-        if (!cuda_ok(cudaMemcpyAsync(k.key_arena, key_cells_at(k.host_keys[j], s0), n, cudaMemcpyHostToDevice,
-                                     static_cast<cudaStream_t>(stream)),
-                     "stage keys", err)) {
-            return false;
-        }
-        n_.key_stage_bytes += int64_t(n);
-        return true;
-    });
-}
-
-uint16_t * kv_tier::stage_keys_ptr(int32_t c) const {
-    return cards_[c].key_s0 < 0 ? nullptr : key_cells_at(cards_[c].key_arena, -cards_[c].key_s0);
-}
-
-bool kv_tier::write_back_keys(int32_t c, int32_t a, int64_t first, int64_t n, void * stream, std::string & err) {
-    return on_device(device_[c], err, [&] {
-        const card & k = cards_[c];
-        const int32_t j = key_slot(c, a);
-        if (decode_ || j < 0 || k.key_a != a || first < k.key_s0 || n < 0 || first + n > k.key_end) {
-            return fail(err, "a key write-back outside the staged chunk");
-        }
-        const size_t b = size_t(n * key_cell_bytes);
-        if (!cuda_ok(cudaMemcpyAsync(key_cells_at(k.host_keys[j], first),
-                                     key_cells_at(k.key_arena, first - k.key_s0), b,
-                                     cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream)),
-                     "write back keys", err)) {
-            return false;
-        }
-        n_.key_write_back_bytes += int64_t(b);
         return true;
     });
 }
@@ -497,14 +382,11 @@ std::string kv_tier::counters_text() const {
     std::snprintf(b, sizeof(b),
                   "KV tier: window %d cells at %lld; gathered blocks %lld + %lld (cards 0, 1: %.1f MiB K and V from "
                   "host memory); window rebuilds %lld (to host %.1f MiB, from host %.1f MiB); prompt flushes %lld, "
-                  "staged %.1f MiB, written back %.1f MiB; index keys (ME6): window to host %.1f MiB, from host "
-                  "%.1f MiB, staged %.3f MiB, written back %.1f MiB",
+                  "staged %.1f MiB, written back %.1f MiB",
                   w_, (long long)lo_, (long long)n_.gathered_blocks[0], (long long)n_.gathered_blocks[1],
                   double((n_.gathered_blocks[0] + n_.gathered_blocks[1]) * block) / mib, (long long)n_.rebuilds,
                   double(n_.flush_bytes) / mib, double(n_.load_bytes) / mib, (long long)n_.flushes,
-                  double(n_.stage_bytes) / mib, double(n_.write_back_bytes) / mib, double(n_.key_flush_bytes) / mib,
-                  double(n_.key_load_bytes) / mib, double(n_.key_stage_bytes) / mib,
-                  double(n_.key_write_back_bytes) / mib);
+                  double(n_.stage_bytes) / mib, double(n_.write_back_bytes) / mib);
     return b;
 }
 

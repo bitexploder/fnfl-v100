@@ -185,6 +185,54 @@ bool mixed_prepare_case(int32_t rows, verdict & v, int32_t off = 0, bool planes 
             vbad += gv[at] == fn::quant::f32_to_f16(vv[size_t(t) * HD + e]) ? 0 : 1;
         }
     }
+    // KVM1 Stage 2A: Q8 draft prompt K/V write (int8 codes + FP16 scales packed at scale_col = 48 in stride 64)
+    {
+        const int32_t scale_stride = 64, scale_col = 48;
+        dbuf          kq(size_t(cells) * HD), vq(size_t(cells) * HD), ks(size_t(cells) * scale_stride * 2),
+            vs(size_t(cells) * scale_stride * 2);
+        if (!kq.zero() || !vq.zero() || !ks.zero() || !vs.zero()) {
+            return false;
+        }
+        fn::draft::kvp_args qka = ka;
+        qka.k_cache             = kq.as<uint16_t>();
+        qka.v_cache             = vq.as<uint16_t>();
+        qka.k_scale             = ks.as<uint16_t>() + scale_col;
+        qka.v_scale             = vs.as<uint16_t>() + scale_col;
+        std::vector<int8_t>   qk, qv;
+        std::vector<uint16_t> qks, qvs;
+        ok = ok && fn::draft::dcp_prepare(qka, fn::ptest::test_stream()) &&
+             cuda_ok(cudaDeviceSynchronize(), "dcp_prepare q8") && kq.get(qk, size_t(cells) * HD) &&
+             vq.get(qv, size_t(cells) * HD) && ks.get(qks, size_t(cells) * scale_stride) &&
+             vs.get(qvs, size_t(cells) * scale_stride);
+        int64_t qkbad = 0, qvbad = 0;
+        for (int32_t t = 0; ok && t < rows; ++t) {
+            const size_t cell = size_t(pos0) + t;
+            for (int32_t g = 0; g < 4; ++g) {
+                float kmax = 0.0f, vmax = 0.0f;
+                for (int32_t e = 0; e < 64; ++e) {
+                    kmax = std::max(kmax, std::fabs(fn::quant::f16_to_f32(gk[cell * HD + g * 64 + e])));
+                    vmax = std::max(vmax, std::fabs(vv[size_t(t) * HD + g * 64 + e]));
+                }
+                const float    ks_got = fn::quant::f16_to_f32(qks[cell * scale_stride + scale_col + g]);
+                const float    vs_got = fn::quant::f16_to_f32(qvs[cell * scale_stride + scale_col + g]);
+                const float    ktol   = std::max(kmax / 127.0f * 0.65f, 1e-4f);
+                const float    vtol   = std::max(vmax / 127.0f * 0.65f, 1e-4f);
+                for (int32_t e = 0; e < 64; ++e) {
+                    const float kd = float(qk[cell * HD + g * 64 + e]) * ks_got;
+                    const float vd = float(qv[cell * HD + g * 64 + e]) * vs_got;
+                    const float kr = fn::quant::f16_to_f32(gk[cell * HD + g * 64 + e]);
+                    const float vr = vv[size_t(t) * HD + g * 64 + e];
+                    qkbad += std::fabs(kd - kr) <= ktol ? 0 : 1;
+                    qvbad += std::fabs(vd - vr) <= vtol ? 0 : 1;
+                }
+            }
+        }
+        v.put("K/V Q8 " + std::to_string(rows) + " positions" + (off != 0 ? " offset " + std::to_string(off) : "") +
+                  (planes ? " supplied planes" : ""),
+              ok && qkbad == 0 && qvbad == 0,
+              std::to_string(qkbad) + " K Q8 decode mismatches; " + std::to_string(qvbad) + " V Q8 decode mismatches");
+        ok = ok && qkbad == 0 && qvbad == 0;
+    }
     const bool pass = ok && mbad == 0 && kbad == 0 && vbad == 0;
     v.put("mixed and K/V " + std::to_string(rows) + " positions" + (off != 0 ? " offset " + std::to_string(off) : "") +
               (planes ? " supplied planes" : ""),

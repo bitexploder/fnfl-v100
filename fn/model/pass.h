@@ -134,6 +134,8 @@ bool pack_dense_all(model & m, std::string & err);
 
 // TTTS2: the Q8_0 head HC (UD-Q4_K_XL), part 0 head_down2_q8, 1 head_up2_q8, in h's slots (head_sub's arguments)
 bool head_q8_sub(const pass_card & p, const fn::hc::sub_args & h, int32_t rows, int32_t part, void * stream);
+// QFFL7 7A: the native FP16 Tensor-Core head HC, part 0 head_down2_f16, 1 head_up2_f16, in h's slots
+bool head_f16_sub(const pass_card & p, const fn::hc::sub_args & h, int32_t rows, int32_t part, void * stream);
 
 // One card's pass of B rows, for a graph capture: begin, stamp, embed, layers lo .. hi with PLE after layer 0, the head,
 // logits, the decision (V1's greedy, or the sampler's stages, o.sampling), commit, finish. u counts the exchange uses
@@ -153,7 +155,7 @@ use_counters pass_graph_counters(const pass_options & o);
 
 // ---- FMU2: the joint verify round on one card (fn/model/layer.h joint_lanes) ----
 //
-// 2..4 slots' rounds of layer_max_rows rows, one graph a card: every lane's begin and embedding, then each layer joint
+// 2..8 slots' rounds of layer_max_rows rows, one graph a card: every lane's begin and embedding, then each layer joint
 // (layer_joint_step; PLE per lane after layer 0), then the head HC of every lane in one launch (hc::head_sub_joint)
 // and each lane's logits, decision, commit and finish. A lane's pieces outside the joint launches are its slot's pass
 // with the lane frame, so each lane's round reads its own descriptor, writes its own state, logits, carry and sampler

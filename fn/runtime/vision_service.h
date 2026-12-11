@@ -30,6 +30,7 @@
 #include "fn/runtime/image_rows.h"
 #include "fn/runtime/prefill.h"
 #include "fn/runtime/target.h"
+#include "fn/vision/borrow.h"
 #include "fn/vision/encoder.h"
 #include "fn/vision/weights.h"
 
@@ -51,8 +52,17 @@ class vision_service final : public pf_images {
 
     // the projector file at path into m's vision classes: read and resolved (weights.h load_host), the FP16 range
     // proof, each card's share converted and placed, the two encoders on their class memory. False (err) when the
-    // classes are missing (the load reserved none) or differ from the plan, or the file is refused
-    bool init(model::model & m, const std::string & path, std::string & err);
+    // classes are missing (the load reserved none) or differ from the plan, or the file is refused.
+    // VIS1B (Route B, host_weights): the classes hold no device weights or scratch (the load reserved the pinned
+    // "vision host weights (VIS1B)" instead); boot converts each share once on the owned upload path, saves its exact
+    // bytes to that class, frees the arena, and the encoders and their scratch stay unallocated until borrow.
+    // chunk (0: vision::enc_chunk) is the encoder's product chunk of Route B's borrowed scratch.
+    // stream (--fnfl-mmproj-host-stream, only with host_weights): the borrowed weight arena is not the whole share
+    // but plan_stages' rotating stage arena (one block at a time: card 0's stage 0 carries the patch embedding,
+    // card 1's last stage the merger); borrow() gates on scratch + that arena + slack and each stage is H2D'd just
+    // before the stage's kernels (stream_stage), reusing the arena as the encoder advances
+    bool init(model::model & m, const std::string & path, std::string & err, bool host_weights = false,
+              int32_t chunk = 0, bool stream = false);
     // the split's back: the planes and block planes only (it embeds nothing; model::vision_params::planes_only)
     bool init_planes(model::model & m, std::string & err);
     // tests (split-test's image case): an image's rows [nx ny][2,560] F32 from rows(span, out) in place of the encoder
@@ -119,6 +129,25 @@ class vision_service final : public pf_images {
                     const image_chunk &   h,
                     model::prompt_chunk & c,
                     std::string &         err);
+    // VIS1B (Route B): the lane's chunk will encode at least one new image (queue_rows, replaying its held rule
+    // against a copy of the lane's held state: held-only chunks never borrow)
+    bool will_encode(int32_t slot, const image_rows & rows, int32_t lane, const image_chunk & h) const;
+    // VIS1B: the device borrow. Gate: cudaMemGetInfo on each card must show the arena, the scratch and 64 MiB of
+    // slack (a full box refuses the image, it does not risk an allocation failure in a running round). Then one
+    // arena and one scratch cudaMalloc a card, one flat H2D copy of each pinned share, the encoders on the scratch,
+    // device_weights::place on the arena (no conversion: the boot's upload produced these exact bytes). Stream mode
+    // (--fnfl-mmproj-host-stream): the arena is plan_stages[c].arena (one stage), the gate counts it instead of the
+    // whole share, and nothing is copied at borrow - stream_stage copies each stage just before its kernels
+    bool borrow(std::string & err);
+    // VIS1B stream: stage `idx` of card c's pinned share into the head of the borrowed arena. The card's encoder
+    // stream drains first (the arena's previous stage dies only when the queued kernels are done with it), then the
+    // stage's one or two H2D copies queue on the same stream, ahead of the stage's kernels that follow
+    bool stream_stage(int32_t c, size_t idx, std::string & err);
+    // VIS1B: the encoders down, both arenas and both scratch frees, the streams drained; idempotent, runs when the
+    // image queue empties (encode_step, forget) and at release. The lane's encoder rows and supplies are class
+    // memory and stay - only the weights and scratch are borrowed.
+    // A borrow that failed part way is returned too (borrow_set holds what it took; s5).
+    void unborrow();
     // the queue front's next encoder blocks, at most `budget` (next_ onward): the patch embedding before block 0, the
     // residual's copy to card 1 before block vision_split, the merger into the lane's encoder rows after the last
     bool advance(int32_t budget, std::string & err);
@@ -136,6 +165,17 @@ class vision_service final : public pf_images {
     void *                 own_s1_ = nullptr;
     vision::device_weights w_[2];
     vision::encoder        enc_[2];
+    // VIS1B (Route B): the projector is pinned host memory; the device shares (a weight arena and the encoders'
+    // scratch) exist only between borrow (a chunk will encode) and unborrow (the queue drained)
+    bool host_mode_ = false;
+    // VIS1B stream (--fnfl-mmproj-host-stream): the arena is one stage at a time (stage_[c] from plan_stages), and
+    // each stage is H2D'd just before its kernels; the encoder runs one block per slice so a stage lives exactly
+    // while its block runs, then the next stage overwrites the arena's head after the card's stream drains
+    bool      host_stream_     = false;
+    bool      borrowed_        = false;
+    int32_t   chunk_           = vision::enc_chunk;  // Route B's borrowed scratch chunk (init's chunk, 0: enc_chunk)
+    vision::borrow_set bs_;  // the borrowed arenas and scratch (borrow to unborrow)
+    vision::stage_plan stage_[2];                 // the stream mode's stage plan (computed once at init)
     int32_t                lanes_        = 0;
     int32_t                lane_rows_[2] = { 0, 0 };
     held                   held_[2];

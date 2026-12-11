@@ -4189,7 +4189,7 @@ void fmu2_lanes(test_ctx &                     c,
     printf(
         "ex-test: fmu2 gate_up_lanes + down_lanes against each lane's own launches at B = R, R = 2 .. 5 (FMS13; "
         "rows R .. 4 of every output and X-F row untouched; %d IQ3 sets at R <= 3 refused and run alone): %d "
-        "formats, %d gate_up sets (lanes 2-4, map 3 and IQ2 map 2, x and X-HMIX), %d down sets (%zu resident "
+        "formats, %d gate_up sets (lanes 2-8, map 3 and IQ2 map 2, x and X-HMIX), %d down sets (%zu resident "
         "pairs); GLU, F32 GLU, "
         "error word and output bitwise, meta by its defined words (%d unspecified bytes differ, not compared), "
         "X-F sent by the launch (FMS2 item 6) against the output's canonical bits, %d sends (halves 0 and 1), "
@@ -4254,7 +4254,7 @@ void fmu2_lanes(test_ctx &                     c,
 
     const refusal rs[] = {
         { "one lane",                              1, 0 },
-        { "five lanes",                            5, 0 },
+        { "nine lanes",                            max_lanes + 1, 0 },  // F16P2: 8 the most
         { "a shared GLU",                          2, 1 },
         { "a shared meta",                         2, 2 },
         { "a table (wt)",                          2, 3 },
@@ -4309,7 +4309,7 @@ void fmu2_lanes(test_ctx &                     c,
         }
     }
     printf(
-        "ex-test: fmu2 lanes refusals (%zu: one and five lanes, a shared GLU or meta, a table, an unprofiled down "
+        "ex-test: fmu2 lanes refusals (%zu: one and nine lanes, a shared GLU or meta, a table, an unprofiled down "
         "pair, map 1, rows 1 and 6): "
         "%s, outputs untouched: %s\n",
         sizeof(rs) / sizeof(rs[0]), refused ? "all refused" : "NOT ALL REFUSED", untouched && ok ? "yes" : "NO");

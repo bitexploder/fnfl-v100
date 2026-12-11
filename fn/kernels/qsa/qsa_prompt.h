@@ -5,9 +5,10 @@
 // positions are the rows' cells plus the slot's offset (rope_off), or supplied planes for the attention's q and k.
 //
 // The index (index owner; qsa.cu, built with -use_fast_math as the decode scorer):
-//   qsp_keys:    the raw index keys bf16(ik) (round to nearest even) at the rows' cells.
-//   summaries:   QA1b's cache-form summary_update over the blocks the half completes ([pos0 / 4, (pos0 + rows) / 4)), the
-//                decode path's pooling bit for bit.
+//   summaries:     QA1b's cache-form summary_update over the blocks the half completes ([pos0 / 4, (pos0 + rows) / 4)),
+//                  reading leading incomplete-block cells from the 16-cell key ring and new cells directly from ik.
+//   qsp_tail_keys: KVM1: writes only the trailing incomplete-block cells [max(pos0, 4 * ((pos0 + rows) / 4)),
+//                  pos0 + rows) (0..3 cells) into the 16-cell ring; run strictly after summary_update.
 //   qsp_queries: each row's 4 index queries normed and roped at its position: the decode scorer's norm_rope, bitwise.
 //   qsp_score:   slabs of up to 128 rows: score[t][b] = sum_h relu(q'[t][h] . summary[b]) (each head an fmaf chain in
 //                element order, the heads ((h0 + h1) + h2) + h3, as the decode scorer), its selection key for every
@@ -67,7 +68,14 @@ struct prompt_ws {
 size_t    prompt_ws_bytes(int32_t max_cells);
 prompt_ws prompt_carve(void * base, int32_t max_cells);
 
-bool qsp_keys(int32_t rows, int32_t pos0, const float * ik, uint16_t * keys, int32_t max_cells, void * stream);
+// KVM1: 1 warp writing only trailing [max(pos0, 4 * ((pos0 + rows) / 4)), pos0 + rows) (0..3 cells) into ring
+// indexed by (cell & ring_mask); skipped with no launch when 0 trailing cells. Run strictly after summary_update.
+bool qsp_tail_keys(int32_t       rows,
+                   int32_t       pos0,
+                   const float * ik,
+                   uint16_t *    ring,
+                   int32_t       ring_mask,
+                   void *        stream);
 
 struct qsp_index_args {
     const float * summaries = nullptr;
@@ -82,6 +90,9 @@ struct qsp_index_args {
     prompt_ws     ws;
     uint32_t *    body    = nullptr;  // the half's bodies (layout above)
     int32_t *     offsets = nullptr;  // [prompt_slabs][129]
+    // KVM1 (Stage 2B): tile-interleaved FP16 summaries
+    bool          f16        = false;
+    int32_t       f16_stride = 0;
 };
 
 // score and select every slab of the half

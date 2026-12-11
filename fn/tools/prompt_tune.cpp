@@ -91,6 +91,7 @@ struct product {
     std::vector<md::dense_weight> src;
     const uint16_t *              b0 = nullptr, *b1 = nullptr;
     int32_t                       n0 = 0, n1 = 0;
+    bool                          f16 = false;  // F16P2: b0, b1 IEEE FP16 (F16P1's load-time FP16 router), not BF16
     // HC: both cards' halves
     fn::hc::hcp_weights           hw;
     // experts: the layer's packed experts and formats
@@ -148,13 +149,15 @@ void bf16_prod(std::vector<product> & ps,
                int32_t                n0,
                const uint16_t *       b1,
                int32_t                n1,
-               int32_t                nn) {
+               int32_t                nn,
+               bool                   f16 = false) {
     product p;
     p.key = md::prompt_dense_key(static_cast<int32_t>(fn::dense::fmt::bf16), 0, D, nn);
     p.b0  = b0;
     p.n0  = n0;
     p.b1  = b1;
     p.n1  = n1;
+    p.f16 = f16;
     add(ps, std::move(p));
 }
 
@@ -194,7 +197,8 @@ std::vector<product> products_of(const md::layer_weights (&w)[2][4],
             bf16_prod(ps, o.idx_q, 512, o.idx_k, 128, 640);
         }
         hc_prods(ps, w[0][l].hc_ffn, w[1][l].hc_ffn);
-        bf16_prod(ps, a.router, NE, a.sh_gate_w, 1, NE + 8);
+        // F16P2: an FP16 router (F16P1, layer_weights::router_f16) is read as FP16, as the prompt path reads it
+        bf16_prod(ps, a.router, NE, a.sh_gate_w, 1, NE + 8, a.router_f16);
         dense_runs(ps, { &a.sh_gate, &a.sh_up }, D, fn::dense::pd_layout::dp2);
         md::dense_weight sd;
         sd.w     = a.ex_sh_down;
@@ -389,6 +393,21 @@ bool dense_launch(bench & b, const product & p, int32_t rows, const md::lad_cfg 
         t.x      = x;
         t.seg[0] = seg;
         t.n_seg  = 1;
+        if (p.src.empty() && p.f16) {
+            // F16P2: prompt.cpp's FP16 router: its rows copied as they are, then zero rows to n (scales 1,
+            // dense_prepare)
+            t.col_scale            = b.prep.as<float>();
+            uint16_t * const w16   = b.w16.as<uint16_t>();
+            const int64_t    rows1 = p.b1 != nullptr ? p.n1 : 0;
+            return cuda_ok(cudaMemcpyAsync(w16, p.b0, size_t(p.n0) * D * 2, cudaMemcpyDeviceToDevice, b.t.s),
+                           "router f16") &&
+                   (p.b1 == nullptr || cuda_ok(cudaMemcpyAsync(w16 + int64_t(p.n0) * D, p.b1, size_t(p.n1) * D * 2,
+                                                               cudaMemcpyDeviceToDevice, b.t.s),
+                                               "gate f16")) &&
+                   cuda_ok(cudaMemsetAsync(w16 + (p.n0 + rows1) * D, 0, size_t(n - p.n0 - rows1) * D * 2, b.t.s),
+                           "router pad") &&
+                   fn::dense::pd_tc(t, b.t.s);
+        }
         if (p.src.empty()) {
             float * cs  = b.prep.as<float>();
             t.col_scale = cs;
@@ -445,6 +464,11 @@ bool dense_prepare(bench & b, const product & p) {
         return true;
     }
     float * cs = b.prep.as<float>();
+    if (p.f16) {  // F16P2: the FP16 router's scales are 1 (prompt.cpp prepare), the padding rows' 0
+        std::vector<float> ones(size_t(p.key.n), 0.0f);
+        std::fill(ones.begin(), ones.begin() + p.n0 + (p.b1 != nullptr ? p.n1 : 0), 1.0f);
+        return cuda_ok(cudaMemcpy(cs, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice), "scales");
+    }
     return cuda_ok(cudaMemset(cs, 0, size_t(p.key.n) * 4), "scales") &&
            fn::dense::pd_bf16_scales(p.b0, p.n0, D, cs, b.t.s) &&
            (p.b1 == nullptr || fn::dense::pd_bf16_scales(p.b1, p.n1, D, cs + p.n0, b.t.s)) &&
@@ -597,6 +621,9 @@ bool tune_key(bench & b, const product & p, int32_t device, key_result & kr, FIL
         rr.rows      = rows;
         int32_t rank = 0;
         for (const md::lad_cfg & c : md::lad_candidates(rk)) {
+            if (p.f16 && !c.retained()) {
+                continue;  // F16P2: the prompt path runs an FP16 router in the retained form only (prompt.cpp)
+            }
             meas mc;
             mc.cfg  = c;
             mc.rank = c.retained() ? 0 : ++rank;

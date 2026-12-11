@@ -106,6 +106,9 @@ struct pt_args {
     // MUP1 piece 2: at most 64 rows run on a 64 x 64 tile, the same outputs; big_tile keeps the 128 x 128 tile (pd-test
     // compares the two bitwise)
     bool big_tile = false;
+    // PF1, TEST ONLY: 0 the rows' and size's choice; 2 the 128 x 128 tile, 3 the 128 x 256 (pd-test compares them with
+    // the choice bitwise)
+    int32_t tile = 0;
 };
 
 bool pd_tc(const pt_args & a, void * stream);
@@ -179,6 +182,17 @@ struct pb_args {
 
 bool pd_bf16(const pb_args & a, void * stream);
 
+// PF1: the Layer-1 PLE products (key and value: pb_args with the same x, rows and k; Q8_0 or BF16 rows, not f32) on
+// the tensor cores: each matrix's rows to FP16 with a power-of-two scale a row (each weight formed exactly as pb_kernel
+// forms it, then scaled and rounded once), x to FP16 with a scale a row, then pd_tc (F32 accumulators, both scales
+// undone in the epilogue). PB3 Amendment 2's prompt-product numerics, not pb_kernel's exact F32 products: the FP64
+// bound of the dense family's products. ws: at least pd_ple_tc_bytes(rows, key.n, value.n, k) bytes (x16 and one
+// 256-column block), 256-byte aligned, free for the call (the prompt path's PLE x buffer, which the products'
+// consumers write after them); the weights are converted in column blocks as large as ws holds (one block at
+// 8,192-row chunks' halves), each followed by its product into its columns of out
+int64_t pd_ple_tc_bytes(int32_t rows, int32_t n_key, int32_t n_value, int32_t k);
+bool    pd_ple_tc(const pb_args & key, const pb_args & value, uint8_t * ws, int64_t ws_bytes, void * stream);
+
 // glu[r][c] (FP16, [rows][ld_glu]) from gate and up F32 [rows][ld] (c < n)
 bool pd_glu(int32_t       rows,
             int32_t       n,
@@ -217,7 +231,7 @@ bool pd_kernel_resources(fmt f, pd_layout lay, pd_resources & r);
 // APF1: pq_tc's kernel for (f, lay), or its BF16 instance (bf16)
 bool pq_tc_resources(bool bf16, fmt f, pd_layout lay, pd_resources & r);
 // pd_tc's kernel and pd_convert's for (f, lay)
-bool pd_tc_resources(pd_resources & r);
+bool pd_tc_resources(pd_resources & r, int32_t which = 0);  // PF1: 0 the 128 x 256 tile, 1 the 128 x 128
 bool pd_convert_resources(fmt f, pd_layout lay, pd_resources & r);
 
 }  // namespace fn::dense

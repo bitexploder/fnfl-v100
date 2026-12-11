@@ -36,7 +36,7 @@ constexpr int32_t pause_default_ms = 100;
 constexpr int32_t pause_min_ms     = 10;
 constexpr int32_t pause_max_ms     = 1000;
 constexpr int32_t max_groups       = 2;  // the split's pipelined groups (resident TP: one)
-constexpr int32_t max_slots        = 8;
+constexpr int32_t max_slots        = 16; // F16P2: the split's slots (fn::runtime::max_split_slots)
 
 // P's range, the CLI's and POST /props' rule: an integer from 10 to 1,000 ms
 bool pause_valid(int64_t ms);

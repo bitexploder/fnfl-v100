@@ -1410,7 +1410,9 @@ std::vector<jcase> f16_cases(const std::vector<jcase> & full) {
             q = q || m.f != fmt::bf16;
             q_epi = q_epi || (m.f != fmt::bf16 && m.e != epi::f32);
         }
-        if (!q || c.route || c.over) {
+        // F16P2: the BF16-only cases too (at 5 .. 8 lanes every joint product runs joint_f16_kernel, BF16 ones
+        // without staging; each BF16 output bitwise the lone launches')
+        if (c.route || c.over) {
             continue;
         }
         out.push_back(c);
@@ -1535,7 +1537,7 @@ bool run(const jcase &                tc,
         fprintf(stderr, "dpj-test q4bench: %s: setup failed\n", tc.name.c_str());
         return false;
     }
-    const int32_t lanes = max_lanes, rr = tc.prof_rr;
+    const int32_t lanes = 4, rr = tc.prof_rr;  // TTTS6's served U (F16P2 left the bench at 4 lanes)
     const bool    lone_site = tc.name.find("draft attention") != std::string::npos;
     // the weight copies: copy c of matrix i at c x its bytes
     size_t        wb        = 0;
@@ -1746,7 +1748,7 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
         }
     } else if (q4p || q4b) {  // the served forms: the switch on at 12 rows and more, off at the catch-up's
         for (jcase c : q4) {
-            c.f16 = c.prof_rr * max_lanes >= 12 && c.name.find("catch-up") == std::string::npos;
+            c.f16 = c.prof_rr * 4 >= 12 && c.name.find("catch-up") == std::string::npos;
             cases.push_back(c);
         }
     } else if (tcm) {  // FMS5: the router cases with the switch on
@@ -1895,10 +1897,12 @@ int fnfl_dpj_test(int device, const char * mode, const char * only) {
     if (f16m) { // FMS6
         cases = f16_cases(cases);
     }
-    const std::vector<int32_t> lane_set = san  ? std::vector<int32_t>{ 2, 4 } :
-                                          f16m ? std::vector<int32_t>{ 3, 4 } :
-                                          q4p  ? std::vector<int32_t>{ max_lanes } :
-                                                 std::vector<int32_t>{ 2, 3, 4 };
+    // F16P2: the FP16 step (f16) and the tensor-core router (tc) at U = 2 .. 8; the bitwise forms stay U <= 4 (5 .. 8
+    // lanes need the FP16 step)
+    const std::vector<int32_t> lane_set = san         ? std::vector<int32_t>{ 2, 4 } :
+                                          f16m || tcm ? std::vector<int32_t>{ 2, 3, 4, 5, 6, 7, 8 } :
+                                          q4p         ? std::vector<int32_t>{ 4 } :
+                                                        std::vector<int32_t>{ 2, 3, 4 };
     // FMS13: every case at R = 2 .. 5 (san: R = 2, the ticket's sanitizer run)
     const std::vector<int32_t> rr_set   = san ? std::vector<int32_t>{ 2 } : std::vector<int32_t>{ 2, 3, 4, 5 };
     int32_t n_fail = 0;

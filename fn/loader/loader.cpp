@@ -88,8 +88,87 @@ slice_info info_of(const model::model & m, int32_t t, int32_t card) {
     return s;
 }
 
-// TTTS2: one run of a converted tensor's file bytes (whole values or blocks) to its resident bytes at dst; the bytes
-// written, -1 when a value has no exact resident form (f32_bf16: a low half not zero)
+// QFFL7 7C: exact IEEE 754 round-to-nearest-even F32 -> FP16 (rejecting |v| > 65504 or NaN/Inf)
+bool f32_to_f16_exact_range(uint32_t u, uint16_t & out) {
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const uint32_t exp = (u >> 23) & 0xffu;
+    const uint32_t mant = u & 0x7fffffu;
+    if (exp == 0xffu) {
+        return false; // NaN or Inf
+    }
+    const int32_t e = static_cast<int32_t>(exp) - 127;
+    if (exp == 0u) {
+        out = static_cast<uint16_t>(sign);
+        return true;
+    }
+    if (e > 15) {
+        return false; // >= 65536
+    }
+    if (e < -25) {
+        out = static_cast<uint16_t>(sign);
+        return true;
+    }
+    if (e < -14) {
+        // subnormal FP16
+        const uint32_t sig = 0x800000u | mant;
+        const int32_t shift = -14 - e + 13; // in 14..24
+        const uint32_t half = 1u << (shift - 1);
+        const uint32_t rem = sig & ((1u << shift) - 1u);
+        uint32_t h = sig >> shift;
+        if (rem > half || (rem == half && (h & 1u) != 0u)) {
+            ++h;
+        }
+        out = static_cast<uint16_t>(sign | h);
+        return true;
+    }
+    const uint32_t rem = mant & 0x1fffu;
+    uint32_t hm = mant >> 13;
+    int32_t he = e + 15;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u) != 0u)) {
+        ++hm;
+        if (hm == 0x400u) {
+            hm = 0u;
+            ++he;
+            if (he >= 31) {
+                return false; // rounds to Inf (> 65504)
+            }
+        }
+    }
+    out = static_cast<uint16_t>(sign | (static_cast<uint32_t>(he) << 10) | hm);
+    return true;
+}
+
+// QFFL7 7A: exact IEEE 754 FP16 -> F32 bits on host
+float f16_to_f32_host(uint16_t h) {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t       u    = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t  e = -14;
+            while ((m & 0x400u) == 0u) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x3ffu;
+            u = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7f800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// TTTS2/QFFL7: one run of a converted tensor's file bytes (whole values or blocks) to its resident bytes at dst; the bytes
+// written, -1 when a value has no exact/in-range resident form
 int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t * dst) {
     switch (c) {
         case model::src_conv::none:
@@ -106,6 +185,51 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
                 std::memcpy(dst + 2 * i, &hi, 2);
             }
             return len / 2;
+        case model::src_conv::f32_f16:
+            for (int64_t i = 0; i < len / 4; ++i) {
+                uint32_t v;
+                std::memcpy(&v, src + 4 * i, 4);
+                uint16_t h = 0;
+                if (!f32_to_f16_exact_range(v, h)) {
+                    return -1;
+                }
+                std::memcpy(dst + 2 * i, &h, 2);
+            }
+            return len / 2;
+        case model::src_conv::bf16_f16:
+            for (int64_t i = 0; i < len / 2; ++i) {
+                uint16_t b;
+                std::memcpy(&b, src + 2 * i, 2);
+                uint16_t h = 0;
+                if (!f32_to_f16_exact_range(static_cast<uint32_t>(b) << 16, h)) {
+                    return -1;
+                }
+                std::memcpy(dst + 2 * i, &h, 2);
+            }
+            return len;
+        case model::src_conv::q8_f16: {
+            if (len % 34 != 0) {
+                return -1;
+            }
+            const int64_t nb = len / 34;
+            for (int64_t b = 0; b < nb; ++b) {
+                uint16_t d_bits = 0;
+                std::memcpy(&d_bits, src + b * 34, 2);
+                const float d = f16_to_f32_host(d_bits);
+                for (int32_t k = 0; k < 32; ++k) {
+                    const int8_t q = static_cast<int8_t>(src[b * 34 + 2 + k]);
+                    const float  v = d * static_cast<float>(q);
+                    uint32_t     u = 0;
+                    std::memcpy(&u, &v, 4);
+                    uint16_t h = 0;
+                    if (!f32_to_f16_exact_range(u, h)) {
+                        return -1;
+                    }
+                    std::memcpy(dst + (b * 32 + k) * 2, &h, 2);
+                }
+            }
+            return nb * 32 * 2;
+        }
     }
     return -1;
 }
@@ -192,10 +316,12 @@ int64_t hc_rows(const model::model & m, const model::region_place & rg) {
     return rg.members[1] >= 0 && !hc_mixed(m, rg) ? hc_low + 4 : hc_low;
 }
 
-// row j of an HC slice's column range c (one stream's 1,280 features, or an up row's 320) to its resident BF16
-// bytes at dst (n values): a copy, or (f32_bf16) the exact narrowing
+// row j of an HC slice's column range c (one stream's 1,280 features, or an up row's 320) to its resident 16-bit
+// (BF16 or F16) bytes at dst (n values): copy, f32->bf16/f16, bf16->f16, or q8->f16
 bool hc_row_bf16(const slice_info & s, int64_t j, int32_t c, int64_t n, uint8_t * dst) {
-    const int64_t src_len = s.conv == model::src_conv::f32_bf16 ? n * 4 : n * 2;
+    const int64_t src_len = s.conv == model::src_conv::q8_f16 ? (n / q8_block) * q8_block_bytes :
+                            (s.conv == model::src_conv::f32_bf16 || s.conv == model::src_conv::f32_f16) ? n * 4 :
+                            n * 2;
     return convert_run(s.conv, s.at(0, j, c), src_len, dst) == n * 2;
 }
 
@@ -331,8 +457,8 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                     const uint8_t * src = s.base + (s.rows[c].first + f) * s.row_bytes;
                     if (q8) {
                         q8_split(src, hc_low / q8_block, h + row * hc_low, h + n_codes + row * (hc_low / q8_block) * 2);
-                    } else {
-                        std::memcpy(h + row * hc_low * 2, src, hc_low * 2);
+                    } else if (convert_run(s.conv, src, s.row_bytes, h + row * hc_low * 2) != hc_low * 2) {
+                        return false;
                     }
                 }
             }
@@ -393,7 +519,8 @@ bool check_shapes(const model::model & m, int32_t t, std::string & err) {
         switch (tp.lay) {
             case layout::hc_down:
             case layout::hc_inject:
-                if ((std::strcmp(tp.format, "BF16") != 0 && std::strcmp(tp.format, "Q8_0") != 0) ||
+                if ((std::strcmp(tp.format, "BF16") != 0 && std::strcmp(tp.format, "F16") != 0 &&
+                     std::strcmp(tp.format, "Q8_0") != 0) ||
                     tp.ne[0] != 4 * fn::n_embd || cp.col_count != hc_streams || cp.row_count != 1 ||
                     rows[0].count != tp.ne[1] || tp.ne[1] != (tp.lay == layout::hc_down ? hc_low : 4)) {
                     return bad("not the HC down/inject shape");
@@ -405,7 +532,8 @@ bool check_shapes(const model::model & m, int32_t t, std::string & err) {
                 }
                 break;
             case layout::hc_up:
-                if ((std::strcmp(tp.format, "BF16") != 0 && std::strcmp(tp.format, "Q8_0") != 0) ||
+                if ((std::strcmp(tp.format, "BF16") != 0 && std::strcmp(tp.format, "F16") != 0 &&
+                     std::strcmp(tp.format, "Q8_0") != 0) ||
                     tp.ne[0] != hc_low || tp.ne[1] != 4 * fn::n_embd || cp.row_count != hc_streams ||
                     cp.col_count != 1 || cols[0].count != tp.ne[0]) {
                     return bad("not the HC up shape");
@@ -616,7 +744,23 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     src.src_bb                 = g.block_bytes;
     src.conv                   = model::src_conv::none;
     const char * gf            = format_name(g.type_name);
-    if (gf != nullptr && std::strcmp(gf, tp.format) == 0) {
+    const auto is_target_router = [&]() {
+        const size_t n = std::strlen(tp.name);
+        static const char * const ends[2] = {".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight"};
+        for (const char * s : ends) {
+            const size_t k = std::strlen(s);
+            if (n > k && std::strcmp(tp.name + n - k, s) == 0) {
+                return std::strcmp(tp.format, "BF16") == 0;
+            }
+        }
+        return false;
+    };
+    const bool router_to_f16 = is_target_router() && gf != nullptr &&
+                               (std::strcmp(gf, "F32") == 0 || std::strcmp(gf, "BF16") == 0);
+    const bool hc_to_f16     = (tp.lay == layout::hc_down || tp.lay == layout::hc_inject || tp.lay == layout::hc_up) &&
+                               gf != nullptr &&
+                               (std::strcmp(gf, "Q8_0") == 0 || std::strcmp(gf, "BF16") == 0 || std::strcmp(gf, "F32") == 0);
+    if (!router_to_f16 && !hc_to_f16 && gf != nullptr && std::strcmp(gf, tp.format) == 0) {
         return true;
     }
     const auto refuse = [&](const char * why) {
@@ -636,21 +780,30 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         case layout::host:
             return refuse("the host table's format is fixed");
         case layout::gguf:
-            if (f32 && placed_bf16) {
+            if (router_to_f16) {
+                res = "F16", rblk = 1, rbb = 2,
+                src.conv = f32 ? model::src_conv::f32_f16 : model::src_conv::bf16_f16;
+            } else if (f32 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
             }  // TTTS3: Q8_0 placed BF16 (UD-Q4_K_XL's PLE key and value, the only ones) stays Q8_0 as stored
             break;
         case layout::hc_down:
         case layout::hc_up:
-            if (!q8 && std::strcmp(gf, "BF16") != 0) {
-                return refuse("an HC layout holds Q8_0 or BF16");
+            if (hc_to_f16) {
+                res = "F16", rblk = 1, rbb = 2;
+                src.conv = q8 ? model::src_conv::q8_f16 : f32 ? model::src_conv::f32_f16 : model::src_conv::bf16_f16;
+            } else if (!q8 && std::strcmp(gf, "BF16") != 0 && std::strcmp(gf, "F16") != 0) {
+                return refuse("an HC layout holds Q8_0, BF16 or F16");
             }
             break;
         case layout::hc_inject:
-            if (f32) {
+            if (hc_to_f16) {
+                res = "F16", rblk = 1, rbb = 2;
+                src.conv = q8 ? model::src_conv::q8_f16 : f32 ? model::src_conv::f32_f16 : model::src_conv::bf16_f16;
+            } else if (f32) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
-            } else if (!q8 && std::strcmp(gf, "BF16") != 0) {
-                return refuse("an HC inject is BF16, Q8_0 or F32 (as BF16)");
+            } else if (!q8 && std::strcmp(gf, "BF16") != 0 && std::strcmp(gf, "F16") != 0) {
+                return refuse("an HC inject is BF16, F16, Q8_0 or F32");
             }
             break;
         case layout::ex1_gate:
@@ -994,14 +1147,15 @@ std::string router_f16_line(const model::model & m) {
     int32_t ts = 0;
     for (int32_t t = 0; t < model::n_tensors; ++t) {
         const model::tensor_place & p = m.tp(t);
-        if (!router_tensor(p.name) || std::strcmp(p.format, "BF16") != 0 || size_t(t) >= m.sources.size() ||
-            m.sources[size_t(t)].file == nullptr) {
+        if (!router_tensor(p.name) ||
+            (std::strcmp(p.format, "BF16") != 0 && std::strcmp(p.format, "F16") != 0) ||
+            size_t(t) >= m.sources.size() || m.sources[size_t(t)].file == nullptr) {
             continue;
         }
         const model::tensor_source & s = m.sources[size_t(t)];
         const uint8_t * b = s.file->data() + s.offset;
-        // TTTS2: an F32 router narrowed to BF16 (f32_bf16) reads each value's high half
-        const bool                   wide = s.conv == model::src_conv::f32_bf16;
+        // TTTS2/QFFL7: an F32 router narrowed to BF16 or F16 reads each value's high half for the BF16->FP16 audit
+        const bool                   wide = s.conv == model::src_conv::f32_bf16 || s.conv == model::src_conv::f32_f16;
         const int64_t                n    = p.stored_bytes / (wide ? 4 : 2);
         for (int64_t i = 0; i < n; ++i) {
             uint16_t v;

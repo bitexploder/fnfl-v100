@@ -164,7 +164,7 @@ case "${1:-}" in
                     SPLIT_K=$2
                     ;;
                 --slots)
-                    [[ "$2" =~ ^[1-8]$ ]] || { echo "fnfl-serve: --slots is 1..8"; exit 2; }
+                    [[ "$2" =~ ^([1-9]|1[0-6])$ ]] || { echo "fnfl-serve: --slots is 1..16"; exit 2; }
                     SLOTS=$2
                     ;;
                 --temp) TEMP=$2 ;;

@@ -71,9 +71,9 @@ void core::rebalance() {
         m.erase(std::remove_if(m.begin(), m.end(), [this](int32_t s) { return !wanted(s); }), m.end());
     }
     if (groups_ == 1) {
-        // one group: every writer in A while it is idle
+        // one group: every writer in A while it is idle (a joint round's lanes at most)
         for (int32_t s : want_) {
-            if (!sent_[0] && !has(members_[0], s) && int32_t(members_[0].size()) < max_writers) {
+            if (!sent_[0] && !has(members_[0], s) && int32_t(members_[0].size()) < max_group) {
                 members_[0].push_back(s);
             }
         }
@@ -97,7 +97,7 @@ void core::rebalance() {
             members_[idle].pop_back();
         }
     }
-    // joiners (and the parked) into an idle group no larger than the other (four at most)
+    // joiners (and the parked) into an idle group no larger than the other (max_group at most)
     for (int32_t s : want_) {
         if (has(members_[0], s) || has(members_[1], s)) {
             continue;
@@ -234,7 +234,7 @@ struct fake {
         std::set<int32_t> seen;
         for (int32_t g = 0; g < 2; ++g) {
             if (int32_t(c.group(g).size()) > max_group) {
-                bad = "a group of more than four";
+                bad = "a group of more than max_group (" + std::to_string(max_group) + ")";
             }
             for (int32_t m : c.group(g)) {
                 if (!seen.insert(m).second) {
@@ -427,8 +427,8 @@ bool self_test(std::string & report) {
             "pipe-test: " + name + ": " + (ok ? "PASS" : "FAIL") + (detail.empty() ? "" : " (" + detail + ")") + "\n";
         failed += ok ? 0 : 1;
     };
-    // 1 .. 8 writers, steady: every writer steps evenly, the groups ceil and floor of n / 2, both groups in flight
-    // together from two writers
+    // 1 .. 16 writers (F16P2; 8 before), steady: every writer steps evenly, the groups ceil and floor of n / 2, both
+    // groups in flight together from two writers
     for (int32_t n = 1; n <= max_writers; ++n) {
         fake f;
         f.set(first(n));
@@ -449,7 +449,7 @@ bool self_test(std::string & report) {
                      (n >= 2 ? "; both groups in flight at " + std::to_string(f.both_in_flight) + " actions" : "") :
                  f.bad);
     }
-    // joins at every point: a writer added before action i (0 .. 29), 0 .. 7 writers before it
+    // joins at every point: a writer added before action i (0 .. 29), 0 .. 15 writers before it
     {
         bool        ok  = true;
         std::string why = "every joiner stepped";
@@ -472,7 +472,7 @@ bool self_test(std::string & report) {
                 }
             }
         }
-        line("joins at every point (0 .. 7 writers, a joiner before actions 0 .. 29)", ok, why);
+        line("joins at every point (0 .. 15 writers, a joiner before actions 0 .. 29)", ok, why);
     }
     // leaves at every point (a cancel: the slot leaves at once, or after its step when its group is in flight)
     {
@@ -500,7 +500,7 @@ bool self_test(std::string & report) {
                 }
             }
         }
-        line("leaves at every point (cancels: 2 .. 8 writers, a leaver before actions 0 .. 29)", ok, why);
+        line("leaves at every point (cancels: 2 .. 16 writers, a leaver before actions 0 .. 29)", ok, why);
     }
     // the end of generation: members end after their steps at random and a queued request takes the slot a few
     // actions later (a server's queue); every invariant holds and the groups stay within one of each other once

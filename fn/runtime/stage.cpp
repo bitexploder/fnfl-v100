@@ -698,7 +698,9 @@ std::string hello_settings(int32_t                      k,
                            int32_t                      spec_d,
                            const std::string &          attention,
                            const std::vector<int32_t> & eog,
-                           bool                         images) {
+                           bool                         images,
+                           bool                         draft_kv_q8,
+                           bool                         idx_f16) {
     std::string s = "k=" + std::to_string(k) + " slots=" + std::to_string(n_slots) + " cells=" + std::to_string(cells) +
                     " pool=" + std::to_string(pool_cells) + " kv=" + (kv_q8 ? "q8" : "bf16") +
                     " d=" + std::to_string(spec_d) + " att=" + attention + " eog=";
@@ -707,7 +709,16 @@ std::string hello_settings(int32_t                      k,
     for (size_t i = 0; i < e.size(); ++i) {
         s += (i ? "," : "") + std::to_string(e[i]);
     }
-    return images ? s + " images=1" : s;  // VIS1: text-only settings keep their text and hash
+    if (images) {
+        s += " images=1";
+    }
+    if (draft_kv_q8) {
+        s += " dkv=q8";
+    }
+    if (idx_f16) {
+        s += " idx=f16";
+    }
+    return s;
 }
 
 std::string hello_hash(const std::string & text) {
@@ -991,18 +1002,22 @@ int32_t leader::read_begin(int32_t                           slot,
     int32_t r = e_->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, images);
     int32_t n_back = a.a;
     bool front_live = r == 0; // the leader's read is prepared (ended below if the read fails)
-    if (r == 0 && n_back != n_processed) {
-        // BG3: the stages' restore points differ (each box chose from its own book): never the request's failure.
-        // Both drop the slot's checkpoints and read it from token 0, as the truncate path does when one box loses them
+    // BG3: the stages' restore points differ (each box chose from its own book): never the request's failure.
+    // F16P2b: both re-begin at the earlier one, min(front, back) (each its latest matching checkpoint at or before
+    // it), until they agree; token 0 always does. The tokens are the same, so a position is total - processed
+    const int32_t total = n_reuse + n_tokens;
+    for (int32_t round = 0; r == 0 && n_back != n_processed && round < 4; ++round) {
         const int32_t was_back = n_back, was_front = n_processed;
+        const int32_t at = round < 3 ? std::max(0, total - std::max(n_back, n_processed)) : 0;
         ctrl cr;
         cr.op = int32_t(op::read_restart);
         cr.slot = slot;
+        cr.a    = at;
         ack ra;
         if (!command(cr, nullptr, ra, ctrl_timeout_s)) {
             return -1;
         }
-        const int32_t rr = ra.status == 0 ? e_->read_restart(slot, n_processed) : -1;
+        const int32_t rr = ra.status == 0 ? e_->read_restart(slot, at, n_processed) : -1;
         n_back = ra.status == 0 ? ra.a : -1;
         read_info ri;
         e_->get_read_info(slot, ri);
@@ -1010,8 +1025,8 @@ int32_t leader::read_begin(int32_t                           slot,
         ++st_.restarts;
         fprintf(stderr,
                 "FNFL split: slot %d: read_begin: the follower processes %d tokens, the leader %d (their checkpoints "
-                "differ): both drop the slot's checkpoints and read from token 0 (%d tokens)%s\n",
-                slot, was_back, was_front, n_processed,
+                "differ): both re-begin at or before %d: now %d / %d%s\n",
+                slot, was_back, was_front, at, n_back, n_processed,
                 ra.status != 0 ? (" [the follower's restart: " + why_of(ra.why, sizeof ra.why) + "]").c_str()
                 : rr != 0      ? (" [the leader's restart: " + e_->error() + "]").c_str()
                                : "");
@@ -1403,7 +1418,7 @@ std::unique_ptr<leader::pending> leader::group_begin(const int32_t * slots, int3
     // the front rounds: the lanes' joint round, then every other member's round alone
     joint_frame * jf    = e_->split_joint();
     bool          joint = false;
-    if (lanes.size() >= 2 && jf != nullptr && !joint_verify_.off && lanes.size() <= size_t(fn::xchg::max_lanes)) {
+    if (lanes.size() >= 2 && jf != nullptr && !joint_verify_.off && lanes.size() <= size_t(jf->max_members())) {
         target *            tt[fn::xchg::max_lanes] = {};
         int32_t             d[fn::xchg::max_lanes] = {}, bud[fn::xchg::max_lanes] = {};
         const int32_t *     prop[fn::xchg::max_lanes] = {};
@@ -1496,7 +1511,7 @@ std::unique_ptr<leader::pending> leader::group_begin_forced(const int32_t * slot
         }
     }
     joint_frame * jf = e_->split_joint();
-    if (n >= 2 && jf != nullptr) {
+    if (n >= 2 && jf != nullptr && n <= jf->max_members()) {  // F16P2: above it (dense FP16 off) each alone
         round_result rf[fn::xchg::max_lanes];
         bool         ok[fn::xchg::max_lanes] = {};
         std::string  why[fn::xchg::max_lanes], jerr;
@@ -2178,8 +2193,20 @@ void follower::next_of(const std::vector<int32_t> & slots, std::vector<pre> & ou
             bool         dok[fn::xchg::max_lanes] = {};
             std::string  dwhy[fn::xchg::max_lanes], derr;
             const auto   t0 = clk::now();
-            if (jf->draft(dt, nm, cf.spec_d, rr, dok, dwhy, derr)) {
-                for (int32_t q = 0; q < nm; ++q) {
+            // F16P2: more lanes than a joint draft step takes draft as two groups (joint_frame::draft_groups); a group
+            // the joint draft refused drafts alone
+            for (const auto & [g0, gn] : joint_frame::draft_groups(nm)) {
+                derr.clear();
+                if (joint_draft_.off || !jf->draft(dt + g0, gn, cf.spec_d, rr + g0, dok + g0, dwhy + g0, derr)) {
+                    if (!joint_draft_.off) {
+                        joint_draft_.refuse("FNFL joint", derr, jf->capture_failed(), "these slots draft alone");
+                    }
+                    for (int32_t q = g0; q < g0 + gn; ++q) {
+                        alone.push_back(lanes[size_t(q)]);
+                    }
+                    continue;
+                }
+                for (int32_t q = g0; q < g0 + gn; ++q) {
                     const size_t i = size_t(lanes[size_t(q)]);
                     if (!dok[q]) {
                         why[i] = dwhy[q];
@@ -2193,10 +2220,8 @@ void follower::next_of(const std::vector<int32_t> & slots, std::vector<pre> & ou
                     }
                     out[i].to_draft_s = since(t0);
                 }
-                drafted = size_t(nm);
-            } else {
-                joint_draft_.refuse("FNFL joint", derr, jf->capture_failed(), "these slots draft alone");
             }
+            drafted = size_t(nm);
         }
     }
     for (size_t q = drafted; q < lanes.size(); ++q) {
@@ -2282,7 +2307,7 @@ void follower::forced_group(const ctrl & c, uint32_t seq) {
     std::vector<bool>         fine(size_t(n), ok);
     std::vector<std::string>  why(size_t(n), ok ? std::string() : "the forced group's boundaries: " + e);
     joint_frame *             jf    = e_->split_joint();
-    const bool                joint = ok && n >= 2 && jf != nullptr;
+    const bool                joint = ok && n >= 2 && jf != nullptr && n <= jf->max_members();  // F16P2
     if (joint) {
         round_result rr[fn::xchg::max_lanes];
         bool         jok[fn::xchg::max_lanes] = {};
@@ -2467,7 +2492,7 @@ void follower::step_group(const ctrl & c, uint32_t seq) {
     std::vector<round_result> rv(static_cast<size_t>(n));
     std::vector<bool>         verified(size_t(n), false);
     joint_frame *             jf = e_->split_joint();
-    if (lanes.size() >= 2 && jf != nullptr) {
+    if (lanes.size() >= 2 && jf != nullptr && lanes.size() <= size_t(jf->max_members())) {  // F16P2
         target *        tt[fn::xchg::max_lanes] = {};
         int32_t         d[fn::xchg::max_lanes] = {}, bud[fn::xchg::max_lanes] = {};
         const int32_t * prop[fn::xchg::max_lanes] = {};
@@ -2550,8 +2575,17 @@ void follower::step_group(const ctrl & c, uint32_t seq) {
             round_result rr[fn::xchg::max_lanes];
             bool         cok[fn::xchg::max_lanes] = {};
             std::string  cwhy[fn::xchg::max_lanes], cerr;
-            if (jf->catchup(ct, nc, rows, rr, cok, cwhy, cerr)) {
-                for (int32_t q = 0; q < nc; ++q) {
+            // F16P2: as the draft, more members than a joint catch-up takes catch up as two groups
+            for (const auto & [g0, gn] : joint_frame::draft_groups(nc)) {
+                cerr.clear();
+                if (joint_catchup_.off) {
+                    break;
+                }
+                if (!jf->catchup(ct + g0, gn, rows + g0, rr + g0, cok + g0, cwhy + g0, cerr)) {
+                    joint_catchup_.refuse("FNFL joint", cerr, jf->capture_failed(), "these slots catch up alone");
+                    continue;
+                }
+                for (int32_t q = g0; q < g0 + gn; ++q) {
                     const int32_t k = cm[size_t(q)];
                     if (!cok[q]) {
                         fail_member(k, run_status::error, "catch-up: " + cwhy[q]);
@@ -2560,8 +2594,6 @@ void follower::step_group(const ctrl & c, uint32_t seq) {
                     cr[size_t(k)]     = rr[q];
                     caught[size_t(k)] = true;
                 }
-            } else {
-                joint_catchup_.refuse("FNFL joint", cerr, jf->capture_failed(), "these slots catch up alone");
             }
         }
     }
@@ -3026,9 +3058,10 @@ bool follower::serve(std::string & why) {
                         break;
                     }
                     case op::read_restart: {
-                        // BG3: the slot's checkpoints dropped and its prepared read from token 0 (leader::read_begin)
+                        // BG3: the prepared read re-begun at or before c.a (F16P2b: leader::read_begin's agreed
+                        // position; 0: token 0)
                         int32_t np = 0;
-                        a.status = e_->read_restart(c.slot, np);
+                        a.status = e_->read_restart(c.slot, c.a, np);
                         a.a = np;
                         if (a.status != 0) {
                             set_why(a.why, sizeof a.why, e_->error());

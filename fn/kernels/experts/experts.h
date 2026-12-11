@@ -297,21 +297,24 @@ bool gate_up_pair_supported(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t
 bool gate_up_pair(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_pair_args & a,
                   void * stream);
 
-// FMU2 (build item 1): a joint round's two to four lanes (fn/runtime/joint.h) at B = rows (FMS13: the round's R,
-// 2 .. 5, every lane alike; lane k's rows at the five-row lane stride) on one card in one 72-block launch each, the
-// lanes' units never mixed. gate_up_lanes: lane k of n runs on blocks k NB .. k NB + NB - 1 (NB =
-// 72 / n: 36, 24, 18) as its own gate_up launch's deal over NB blocks (ME10's form of the snake deal), with
+// FMU2 (build item 1): a joint round's two to eight lanes (fn/runtime/joint.h; F16P2: four before) at B = rows (FMS13:
+// the round's R, 2 .. 5, every lane alike; lane k's rows at the five-row lane stride) on one card in one launch each
+// (gate_up_lanes at 5 .. 8 lanes: two launches of ceil and floor of lanes / 2), the lanes' units never mixed.
+// down_lanes at L lanes takes L floor(72 / L) blocks (70 at 5 and 7 lanes), its block j of a lane the lone launch's
+// blocks 72 j / NB .. 72 (j + 1) / NB - 1. gate_up_lanes: lane k of n runs on blocks k NB .. k NB + NB - 1 (NB = 72 /
+// n: 36, 24, 18) as its own gate_up launch's deal over NB blocks (ME10's form of the snake deal), with
 // gate_up_kernel_u's body on its own arguments s[k], so each lane's GLU, meta and status are bitwise its own gate_up
 // launch's (every unit's arithmetic, staging and reduction order are the block's alone). down_lanes: block i runs lane
 // k = i / NB and in it the lone launch's blocks n (i % NB) .. n (i % NB) + n - 1 in turn, their output rows and walk
 // unchanged, after one staging of the lane's GLU slots (which block runs an item changes no result: down_kernel), so
 // each lane's out is bitwise its own down launch's. Supported: the resident target formats down's and gate_up's map 2
 // or 3 bodies take at B = rows (IQ2 routed gate/up at rows 2 .. 5 and IQ3 at 4 and 5, each with a deployed triple: the
-// lone IQ3 launch at B <= 3 is the per-triple kernel, which has no lanes form; Q2_0 or IQ4_NL down), no table (wt),
-// no run_if or skip, each lane valid for its lone launch, the lanes' distinct GLU, meta and out buffers (the status
-// word may be shared: every writer stores 1), the same class table and activation form (x or hmix). Unsupported:
-// false, nothing enqueued, and the caller launches each lane alone; false after a failed launch submission.
-constexpr int32_t max_lanes = 4;
+// lone IQ3 launch at B <= 3 is the per-triple kernel, which has no lanes form; Q2_0 or IQ4_NL down), no table (wt), no
+// run_if or skip, each lane valid for its lone launch, the lanes' distinct GLU, meta and out buffers (the status word
+// may be shared: every writer stores 1), the same class table and activation form (x or hmix). Unsupported: false,
+// nothing enqueued, and the caller launches each lane alone; false after a failed launch submission.
+constexpr int32_t max_lanes = 8;  // F16P2 (4 before)
+constexpr int32_t gu_lanes_launch = 4; // F16P2: gate_up_lanes runs more lanes as two launches
 struct gate_up_lanes_args {
     gate_up_args s[max_lanes];
 };
@@ -343,7 +346,7 @@ bool write_meta(int32_t rows, const int32_t * ids, const class_table & cw, uint8
 
 // The deployed instantiations (experts_inst.h), in that list's order; i out of range returns false
 constexpr int32_t n_gate_up_inst = 31;
-constexpr int32_t n_down_inst = 5;
+constexpr int32_t n_down_inst = 7;
 bool gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 // ME1: the Q4 candidate's instantiations (experts_inst.h FN_EXPERTS_Q4_*), not deployed: the tests' list

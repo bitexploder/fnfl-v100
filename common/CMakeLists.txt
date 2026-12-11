@@ -168,3 +168,11 @@ if (LLAMA_LLGUIDANCE)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
+
+# FNFL flag-rename parity test (host only: no card, no model): every deprecated spelling must parse to
+# the same params.fnfl field, with the same validation, as the canonical replacement it aliases
+add_executable(fnfl-flag-test EXCLUDE_FROM_ALL
+    fnfl_flag_test.cpp
+)
+target_include_directories(fnfl-flag-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(fnfl-flag-test PRIVATE llama-common)

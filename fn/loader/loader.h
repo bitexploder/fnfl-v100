@@ -59,12 +59,20 @@ struct load_params {
     // KV8 (--fnfl-kv-format q8, resident TP on two devices): the target KV in the 8-bit format (state_params::kv_q8);
     // pool_cells (more than one slot): the KV pool's physical cells, at least a slot's (0: a slot's)
     bool kv_q8 = false;
+    // KVM1: sparse draft index reservation, Q8 draft KV, FP16 tile-interleaved summaries
+    bool draft_sparse = true;
+    bool draft_kv_q8  = false;
+    bool idx_f16      = false;
     int32_t pool_cells = 0;
     // TTTS1: this box's window (fn/model/state.h): the tensors outside it are not placed (model::win)
     model::window          win;
     // VIS1 Stage B: the vision projector's file (empty: none). load_for_run reserves the vision classes for it on a
     // box that embeds (win.ple()); the engine loads the file into them (engine_config::mmproj)
     std::string            mmproj;
+    // VIS1B (Route B, --fnfl-mmproj-host): the projector host-resident, the device share borrowed per image
+    // (model::vision_params host_weights, vision_service::borrow); valid with mmproj on a box that embeds only
+    // (fnfl_glue refuses the other combinations)
+    bool                   mmproj_host = false;
     // VIS1 Stage B: the split's back when its front reads images: the rope planes' classes only (model::vision_params
     // planes_only), on a box that does not embed
     bool                   image_planes = false;

@@ -2816,7 +2816,8 @@ int fnfl_hcj_test(int dev0, int dev1) {
                  c.hw_down.put(hbf, c.st) && cuda_ok(cudaStreamSynchronize(c.st), "weights");
         }
         // each lane its own inputs, at R rows (FMS13: 2 .. 5; rows R .. 4 NaN); the rejects at five rows
-        const kind kinds[fn::xchg::max_lanes] = {kind::plain, kind::stress, kind::zero_hx, kind::special};
+        const kind kinds[fn::xchg::max_lanes] = {kind::plain, kind::stress, kind::zero_hx, kind::special,
+                                                 kind::stress, kind::plain,  kind::zero_hx, kind::plain};
         const auto lanes_inputs               = [&](int32_t rows) {
             bool good = true;
             for (int32_t k = 0; k < fn::xchg::max_lanes && good; ++k) {
@@ -2829,7 +2830,7 @@ int fnfl_hcj_test(int dev0, int dev1) {
         ok = ok && lanes_inputs(fn::hc::max_rows) && joint_rejects(ln);
         for (int32_t rows = 2; rows <= fn::hc::max_rows && ok; ++rows) {
             ok = lanes_inputs(rows);
-            for (int32_t lanes = 2; lanes <= fn::xchg::max_lanes && ok; ++lanes) {
+            for (int32_t lanes = 2; lanes <= fn::hc::sub_joint_max_lanes && ok; ++lanes) {
                 for (const bool head : { false, true }) {
                     ok = joint_case(ln, lanes, kinds, head, rows) && ok;
                 }
@@ -2867,7 +2868,8 @@ int fnfl_hcj_test(int dev0, int dev1) {
             for (int32_t lanes = 2; lanes <= fn::xchg::max_lanes && ok; ++lanes) {
                 ok = q8_lanes_case(ln, lanes, rows, q8_form::head, "hcj q8 head") && ok;
                 ok = q8_lanes_case(ln, lanes, rows, q8_form::sub, "hcj q8 sub") && ok;  // TTTS4 item 1
-                ok = q8j_case(ln, lanes, rows, "hcj q8 joint") && ok;                   // TTTS4 item 3
+                ok = (lanes > fn::hc::sub_joint_max_lanes || q8j_case(ln, lanes, rows, "hcj q8 joint")) &&
+                     ok;  // TTTS4 item 3
             }
         }
         ok = devices_idle(ln) && ok;
@@ -2959,7 +2961,8 @@ int fnfl_hcmix_test(int dev0, int dev1, const char * model) {
                 ok = ok && ln.back()->rg.ok() && ln.back()->k0.st != nullptr && ln.back()->k1.st != nullptr;
             }
             ok                                    = ok && put(ln[0]->c, w) && q8j_rejects(ln);
-            const kind kinds[fn::xchg::max_lanes] = { kind::plain, kind::stress, kind::zero_hx, kind::plain };
+            const kind kinds[fn::xchg::max_lanes] = { kind::plain,  kind::stress, kind::zero_hx, kind::plain,
+                                                      kind::stress, kind::plain,  kind::zero_hx, kind::plain };
             for (int32_t rows = 2; rows <= fn::hc::max_rows && ok; ++rows) {
                 for (int32_t k = 0; k < fn::xchg::max_lanes && ok; ++k) {
                     inputs in;
@@ -2974,7 +2977,8 @@ int fnfl_hcmix_test(int dev0, int dev1, const char * model) {
                 }
                 for (int32_t lanes = 2; lanes <= fn::xchg::max_lanes && ok; ++lanes) {
                     ok = q8_lanes_case(ln, lanes, rows, q8_form::mix, "hcmix lanes") && ok;
-                    ok = q8j_case(ln, lanes, rows, "hcmix joint") && ok;  // TTTS4 item 3: hc::sub_joint_q8
+                    ok = (lanes > fn::hc::sub_joint_max_lanes || q8j_case(ln, lanes, rows, "hcmix joint")) &&
+                         ok;  // TTTS4 item 3: hc::sub_joint_q8
                 }
             }
             ok = devices_idle(ln) && ok;
@@ -2985,5 +2989,357 @@ int fnfl_hcmix_test(int dev0, int dev1, const char * model) {
         cudaSetDevice(dev0);
     }
     printf("hcmix-test: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// ---- F16P1: the FP16 tensor-core HC (hc_f16.cu) ----
+namespace {
+
+// hc_f16.cu's bound for the products' outputs (moments u and q, inject, mixed): max |err| / max |ref| a row (a row and
+// stream for the moments), two FP16 roundings in series with margin; x and v stay F32 (rel_bound)
+constexpr double f16_bound = 2e-3;
+constexpr int32_t f16_subs = 2; // sublayer 0 at slot 0, sublayer 1 at slot 1 resetting slot 0
+
+struct f16_out {
+    std::vector<float>    x[2], mom[2], inject[2], full[2], scales[2];
+    std::vector<int8_t>   codes[2];
+    std::vector<uint32_t> hc_slot0[2];  // after sublayer 1: X-HC slot 0 (reset)
+};
+
+// BF16 bits to FP16 bits; the test weights are BF16 values in FP16's normal range, so the conversion is exact
+bool f16_of(const std::vector<uint16_t> & bf, std::vector<uint16_t> & out) {
+    out.resize(bf.size());
+    for (size_t i = 0; i < bf.size(); ++i) {
+        const float v = static_cast<float>(from_bf16(bf[i]));
+        out[i]        = fn::quant::f32_to_f16(v);
+        if (fn::quant::f16_to_f32(out[i]) != v) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// make_weights' weights with every value below FP16's normal range (2^-14) set to zero, so every weight is exactly
+// both a BF16 and an FP16 value; the exact values (the reference's) and the card repacks follow
+void f16_exact_weights(weights & w) {
+    const auto flush = [](std::vector<uint16_t> & h, std::vector<float> & f) {
+        for (size_t i = 0; i < h.size(); ++i) {
+            if (std::fabs(from_bf16(h[i])) < std::ldexp(1.0, -14)) {
+                h[i] = 0;
+            }
+            f[i] = static_cast<float>(from_bf16(h[i]));
+        }
+    };
+    flush(w.down, w.down_f);
+    flush(w.inject, w.inject_f);
+    flush(w.up, w.up_f);
+    repack(w);
+}
+
+// lane k's down and up arguments for card r's sublayer n (slot n, n > 0 resetting slot n - 1), on lane 0's weights
+fn::hc::down2_args f16_down_args(const jlanes & ln, size_t k, int32_t r, int32_t n, bool head) {
+    using fn::xchg::msg;
+    card2 &             c  = *ln[k]->c[r];
+    const card2 &       wc = *ln[0]->c[r];
+    fn::xchg::rings &   rg = ln[k]->rg;
+    fn::hc::down2_args  a;
+    a.d          = { head ? wc.hw_down.p : wc.w_down.p, c.hres.p, c.hx.p, c.hpost.p, wc.gamma.p,
+                     c.x.p + n * card2::n_x, c.mom.p + n * card2::n_m };
+    a.hc_peer    = rg.slot(1 - r, msg::hc, n);
+    a.hc_reset   = n > 0 ? rg.slot(r, msg::hc, n - 1) : nullptr;
+    a.hmix_reset = n > 0 ? rg.slot(r, msg::hmix, n - 1) : nullptr;
+    return a;
+}
+
+fn::hc::up2_args f16_up_args(const jlanes & ln, size_t k, int32_t r, int32_t n, bool head) {
+    using fn::xchg::msg;
+    card2 &           c  = *ln[k]->c[r];
+    const card2 &     wc = *ln[0]->c[r];
+    fn::xchg::rings & rg = ln[k]->rg;
+    return { wc.w_up.p,
+             c.mom.p + n * card2::n_m,
+             rg.slot(r, msg::hc, n),
+             c.x.p + n * card2::n_x,
+             wc.gamma.p,
+             head ? nullptr : c.inj.p + n * card2::n_j,
+             rg.slot(r, msg::hmix, n),
+             rg.slot(1 - r, msg::hmix, n),
+             c.runs.p,
+             rg.err(r),
+             r };
+}
+
+// lanes ks (one, or 2 .. 8 in one launch each; F16P2) at rows: f16_subs sublayers on both cards, then ready, the
+// outputs read
+bool f16_run(const jlanes & ln, const std::vector<size_t> & ks, int32_t rows, bool head, std::vector<f16_out> & out) {
+    using fn::xchg::msg;
+    const int32_t U  = static_cast<int32_t>(ks.size());
+    const int32_t mw = head ? fn::hc::n_mom_head : M;
+    bool          ok = true;
+    for (const size_t k : ks) {
+        ok = ok && ln[k]->rg.reset_all();
+        for (int32_t r = 0; r < 2 && ok; ++r) {
+            card2 & c = *ln[k]->c[r];
+            ok        = cuda_ok(cudaSetDevice(c.dev), "cudaSetDevice") && c.x.poison(c.st) && c.mom.poison(c.st) &&
+                 c.inj.poison(c.st) && c.full.poison(c.st) && c.codes.poison(c.st) && c.scales.poison(c.st);
+        }
+    }
+    ok = ok && devices_idle(ln);
+    for (int32_t n = 0; n < f16_subs && ok; ++n) {
+        for (int32_t part = 0; part < 2 && ok; ++part) {
+            for (int32_t r = 0; r < 2 && ok; ++r) {
+                fn::hc::down2_args d[fn::xchg::max_lanes];
+                fn::hc::up2_args   u[fn::xchg::max_lanes];
+                for (int32_t i = 0; i < U; ++i) {
+                    d[i] = f16_down_args(ln, ks[size_t(i)], r, n, head);
+                    u[i] = f16_up_args(ln, ks[size_t(i)], r, n, head);
+                }
+                const cudaStream_t st = launch_stream(ln[0]->c, r);
+                ok = cuda_ok(cudaSetDevice(ln[0]->c[r]->dev), "cudaSetDevice");
+                if (part == 0) {
+                    ok = ok && (U == 1 ? (head ? fn::hc::head_down2_f16(rows, d[0], st) : fn::hc::down2_f16(rows, d[0], st)) :
+                                         (head ? fn::hc::head_down2_f16_lanes(U, rows, d, st) :
+                                                 fn::hc::down2_f16_lanes(U, rows, d, st)));
+                } else {
+                    ok = ok && (U == 1 ? (head ? fn::hc::head_up2_f16(rows, u[0], st) : fn::hc::up2_f16(rows, u[0], st)) :
+                                         (head ? fn::hc::head_up2_f16_lanes(U, rows, u, st) :
+                                                 fn::hc::up2_f16_lanes(U, rows, u, st)));
+                }
+                if (!ok) {
+                    printf("hcf16-test: launch refused (U %d rows %d head %d part %d)  FAIL\n", U, rows, head, part);
+                }
+            }
+        }
+        for (int32_t i = 0; i < U && ok; ++i) {
+            const size_t k = ks[size_t(i)];
+            for (int32_t r = 0; r < 2 && ok; ++r) {
+                card2 &                  c  = *ln[k]->c[r];
+                const fn::hc::ready_args ra = { ln[k]->rg.slot(r, msg::hmix, n), c.full.p + n * card2::n_full,
+                                                c.codes.p + n * card2::n_full, c.scales.p + n * card2::n_sc,
+                                                ln[k]->rg.err(r), r, 0 };
+                ok = cuda_ok(cudaSetDevice(c.dev), "cudaSetDevice") && fn::hc::ready(rows, ra, launch_stream(ln[0]->c, r));
+            }
+        }
+    }
+    ok = ok && wait_two(ln[0]->c, hc2_timeout_s) && devices_idle(ln);
+    out.assign(size_t(U) * f16_subs, f16_out{});
+    for (int32_t i = 0; i < U && ok; ++i) {
+        const size_t k = ks[size_t(i)];
+        uint32_t     e[2] = { ~0u, ~0u };
+        ok                = ln[k]->rg.read_err(0, e[0]) && ln[k]->rg.read_err(1, e[1]);
+        if (ok && (e[0] != 0u || e[1] != 0u)) {
+            printf("hcf16-test: lane %zu error words 0x%x 0x%x  FAIL\n", k, e[0], e[1]);
+            return false;
+        }
+        for (int32_t n = 0; n < f16_subs && ok; ++n) {
+            f16_out & o = out[size_t(i) * f16_subs + size_t(n)];
+            for (int32_t r = 0; r < 2 && ok; ++r) {
+                card2 & c = *ln[k]->c[r];
+                ok        = cuda_ok(cudaSetDevice(c.dev), "cudaSetDevice") &&
+                     get_part(c.x, n * card2::n_x, size_t(rows) * S * F, o.x[r], c.st) &&
+                     get_part(c.mom, n * card2::n_m, size_t(rows) * mw, o.mom[r], c.st) &&
+                     get_part(c.inj, n * card2::n_j, size_t(rows) * J, o.inject[r], c.st) &&
+                     get_part(c.full, n * card2::n_full, size_t(rows) * D, o.full[r], c.st) &&
+                     get_part(c.codes, n * card2::n_full, size_t(rows) * D, o.codes[r], c.st) &&
+                     get_part(c.scales, n * card2::n_sc, size_t(rows) * (D / 32) * 2, o.scales[r], c.st) &&
+                     cuda_ok(cudaStreamSynchronize(c.st), "read");
+                if (ok && n == 1) {
+                    o.hc_slot0[r].resize(size_t(fn::xchg::slot_words(msg::hc)));
+                    ok = cuda_ok(cudaMemcpy(o.hc_slot0[r].data(), ln[k]->rg.slot(r, msg::hc, 0),
+                                            o.hc_slot0[r].size() * 4, cudaMemcpyDeviceToHost),
+                                 "hc slot");
+                }
+            }
+        }
+        int64_t bad = 0;
+        ok          = ok && hmix_slot_reset(ln[k]->rg, 0, bad);
+        if (ok && bad != 0) {
+            printf("hcf16-test: lane %zu X-HMIX slot 0 not reset after sublayer 1 (%lld words)  FAIL\n", k,
+                   static_cast<long long>(bad));
+            return false;
+        }
+    }
+    return ok;
+}
+
+template <typename T> bool same_vec(const std::vector<T> & a, const std::vector<T> & b) {
+    return a.size() == b.size() && (a.empty() || memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+
+bool same_f16_out(const f16_out & a, const f16_out & b, bool head) {
+    bool same = true;
+    for (int32_t r = 0; r < 2; ++r) {
+        same = same && same_vec(a.x[r], b.x[r]) && same_vec(a.mom[r], b.mom[r]) && same_vec(a.full[r], b.full[r]) &&
+               same_vec(a.codes[r], b.codes[r]) && same_vec(a.scales[r], b.scales[r]) &&
+               (head || same_vec(a.inject[r], b.inject[r]));
+    }
+    return same;
+}
+
+// one lane's sublayer 0 against FP64, the formats, both cards, and sublayer 1 bitwise sublayer 0
+bool f16_check(const f16_out & o, const f16_out & o1, const reference & ref, int32_t rows, bool head,
+               const std::string & label) {
+    const int32_t mw = head ? fn::hc::n_mom_head : M;
+    double        ex = 0.0, ev = 0.0, eu = 0.0, ej = 0.0, emix = 0.0;
+    for (int32_t r = 0; r < 2; ++r) {
+        for (int32_t b = 0; b < rows; ++b) {
+            for (int32_t s = 0; s < S; ++s) {
+                const size_t o_x = (size_t(b) * S + s) * F, o_r = (size_t(b) * S + s) * D + size_t(r) * F;
+                ex = std::max(ex, rel_err(o.x[r].data() + o_x, ref.x.data() + o_r, F, [](size_t i) { return i; }));
+                // the moments: v, then u (320) and q (4, normal mode) of stream s, as one row
+                const float *  g  = o.mom[r].data() + size_t(b) * mw;
+                const double * rm = ref.mom[r].data() + size_t(b) * M;
+                ev = std::max(ev, std::fabs(g[s] - rm[s]) / std::fabs(rm[s]));
+                std::vector<float>  gu;
+                std::vector<double> ru;
+                for (int32_t j = 0; j < (head ? L : RD); ++j) {
+                    const int32_t at = j < L ? 4 + L * s + j : 4 + L * S + J * s + (j - L);
+                    gu.push_back(g[at]);
+                    ru.push_back(rm[at]);
+                }
+                eu = std::max(eu, rel_err(gu.data(), ru.data(), gu.size(), [](size_t i) { return i; }));
+            }
+            if (!head) {
+                ej = std::max(ej, rel_err(o.inject[r].data() + size_t(b) * J, ref.inject.data() + size_t(b) * J, J,
+                                          [](size_t i) { return i; }));
+            }
+            emix = std::max(emix, rel_err(o.full[r].data() + size_t(b) * D, ref.mixed.data() + size_t(b) * D, D,
+                                          [](size_t i) { return i; }));
+        }
+    }
+    std::vector<int8_t> want_codes(size_t(rows) * D);
+    std::vector<float>  want_scales(size_t(rows) * (D / 32) * 2);
+    fn::quant::act_quantize_ref(o.full[0].data(), rows, D, want_codes.data(), want_scales.data());
+    const bool cards  = same_vec(o.full[0], o.full[1]) && same_vec(o.codes[0], o.codes[1]) &&
+                       same_vec(o.scales[0], o.scales[1]) && (head || same_vec(o.inject[0], o.inject[1]));
+    const bool format = same_vec(o.codes[0], want_codes) && same_vec(o.scales[0], want_scales);
+    const bool repeat = same_f16_out(o, o1, head);
+    bool       reset  = true;
+    for (int32_t r = 0; r < 2; ++r) {
+        for (const uint32_t w : o1.hc_slot0[r]) {
+            reset = reset && w == fn::xchg::sentinel;
+        }
+    }
+    const bool pass = ex <= rel_bound && ev <= rel_bound && eu <= f16_bound && ej <= f16_bound &&
+                      emix <= f16_bound && cards && format && repeat && reset;
+    printf("hcf16-test %-28s x %.1e v %.1e u,q %.2e inject %.2e mixed %.2e; cards %s; act_ref %s; repeat %s; "
+           "resets %s%s\n",
+           label.c_str(), ex, ev, eu, ej, emix, cards ? "yes" : "NO", format ? "yes" : "NO", repeat ? "yes" : "NO",
+           reset ? "yes" : "NO", pass ? "" : "  FAIL");
+    return pass;
+}
+
+bool f16_rejects(const jlanes & ln) {
+    const cudaStream_t       st = ln[0]->c[0]->st;
+    const fn::hc::down2_args d[2] = { f16_down_args(ln, 0, 0, 0, false), f16_down_args(ln, 1, 0, 0, false) };
+    const fn::hc::up2_args   u[2] = { f16_up_args(ln, 0, 0, 0, false), f16_up_args(ln, 1, 0, 0, false) };
+    fn::hc::down2_args       dm = d[0];
+    dm.d.hx                     = dm.d.hx + 1;  // misaligned
+    fn::hc::up2_args uc         = u[1];
+    uc.card                     = 1;            // a lane on the other card
+    fn::hc::down2_args dw       = d[1];
+    dw.d.w_down                 = ln[1]->c[0]->w_down.p;  // a lane on other weights
+    const fn::hc::down2_args dx[2] = { d[0], dw };
+    const fn::hc::up2_args   ux[2] = { u[0], uc };
+    const bool refused = !fn::hc::down2_f16(0, d[0], st) && !fn::hc::down2_f16(6, d[0], st) &&
+                         !fn::hc::up2_f16(6, u[0], st) && !fn::hc::down2_f16(2, dm, st) &&
+                         !fn::hc::down2_f16(2, d[0], nullptr) && !fn::hc::down2_f16_lanes(1, 2, d, st) &&
+                         !fn::hc::down2_f16_lanes(fn::xchg::max_lanes + 1, 2, d, st) &&
+                         !fn::hc::down2_f16_lanes(2, 1, d, st) &&
+                         !fn::hc::up2_f16_lanes(2, 6, u, st) && !fn::hc::down2_f16_lanes(2, 2, dx, st) &&
+                         !fn::hc::up2_f16_lanes(2, 2, ux, st);
+    printf("hcf16-test rejects (rows, lanes, alignment, stream, weights, card): %s\n", refused ? "yes" : "NO  FAIL");
+    return refused && cuda_ok(cudaGetLastError(), "rejects");
+}
+
+}  // namespace
+
+int fnfl_hcf16_test(int dev0, int dev1) {
+    if (dev0 == dev1) {
+        printf("hcf16-test: loopback on device %d: both cards' launches on one stream, every send before its read\n",
+               dev0);
+    } else if (!fn::xchg::enable_peer_access(dev0, dev1)) {
+        printf("hcf16-test: FAIL (no peer access)\n");
+        return 1;
+    }
+    bool ok = true;
+    {
+        weights w;
+        make_weights(w);
+        f16_exact_weights(w);
+        jlanes ln;
+        for (int32_t k = 0; k < fn::xchg::max_lanes; ++k) {
+            ln.push_back(std::make_unique<jlane>(dev0, dev1));
+            ok = ok && ln.back()->rg.ok() && ln.back()->k0.st != nullptr && ln.back()->k1.st != nullptr;
+        }
+        // lane 0's cards hold the FP16 weights every lane reads: the sublayer's down and up, the head's down
+        for (int32_t r = 0; r < 2 && ok; ++r) {
+            card2 &               c = *ln[0]->c[r];
+            std::vector<uint16_t> wd, wu, hd(static_cast<size_t>(fn::hc::w_down_head_elems));
+            ok = f16_of(w.w_down[r], wd) && f16_of(w.w_up[r], wu);
+            if (!ok) {
+                printf("hcf16-test: a test weight has no exact FP16 form  FAIL\n");
+                break;
+            }
+            for (int32_t s = 0; s < S; ++s) {
+                std::copy_n(&wd[static_cast<size_t>(s) * RD * F], static_cast<size_t>(L) * F,
+                            &hd[static_cast<size_t>(s) * L * F]);
+            }
+            ok = cuda_ok(cudaSetDevice(c.dev), "cudaSetDevice") && c.w_down.put(wd, c.st) && c.w_up.put(wu, c.st) &&
+                 c.gamma.put(w.gamma_card[r], c.st) && c.hw_down.put(hd, c.st) &&
+                 cuda_ok(cudaStreamSynchronize(c.st), "weights");
+        }
+        ok = ok && f16_rejects(ln);
+        // F16P2: lanes 4 .. 7 (U = 5 .. 8) repeat the kinds with other scales (lane_scale)
+        const kind  kinds[fn::xchg::max_lanes]      = { kind::plain,  kind::stress, kind::zero_hx, kind::plain,
+                                                        kind::stress, kind::plain,  kind::zero_hx, kind::plain };
+        const float lane_scale[fn::xchg::max_lanes] = { 1.0f, 1.0f, 1.0f, -0.5f, 2.0f, -1.0f, 0.25f, -4.0f };
+        for (int32_t rows = 1; rows <= fn::hc::max_rows && ok; ++rows) {
+            reference ref[fn::xchg::max_lanes];
+            for (int32_t k = 0; k < fn::xchg::max_lanes && ok; ++k) {
+                inputs in;
+                make_inputs(in, rows, kinds[k]);
+                // lane 3: lane 0's rows negated, halved; F16P2: lanes 4 .. 7 their kind's rows at other scales
+                for (size_t i = 0; lane_scale[k] != 1.0f && i < in.hres.size(); ++i) {
+                    in.hres[i] *= lane_scale[k];
+                }
+                for (size_t i = 0; lane_scale[k] != 1.0f && i < in.hx.size(); ++i) {
+                    in.hx[i] *= lane_scale[k];
+                }
+                make_reference(w, in, ref[k]);
+                ok = put_inputs(ln[size_t(k)]->c, in) && devices_idle(ln);
+            }
+            for (const bool head : { false, true }) {
+                // each lane alone (U = 1), against FP64; then 2 .. 8 lanes in one launch, each lane bitwise its own
+                std::vector<f16_out> lone[fn::xchg::max_lanes];
+                for (int32_t k = 0; k < fn::xchg::max_lanes && ok; ++k) {
+                    ok = f16_run(ln, { size_t(k) }, rows, head, lone[k]) &&
+                         f16_check(lone[k][0], lone[k][1], ref[k], rows, head,
+                                   std::string(head ? "head" : "sub") + " U1 R" + std::to_string(rows) + " lane " +
+                                       std::to_string(k) + " " + kind_name(kinds[k])) &&
+                         ok;
+                }
+                for (int32_t U = 2; U <= fn::xchg::max_lanes && rows >= 2 && ok; ++U) {
+                    std::vector<size_t> ks;
+                    for (int32_t k = 0; k < U; ++k) {
+                        ks.push_back(size_t(k));
+                    }
+                    std::vector<f16_out> j;
+                    ok        = f16_run(ln, ks, rows, head, j);
+                    bool same = ok;
+                    for (int32_t k = 0; k < U && ok; ++k) {
+                        same = same && same_f16_out(j[size_t(k) * f16_subs], lone[k][0], head) &&
+                               same_f16_out(j[size_t(k) * f16_subs + 1], lone[k][1], head);
+                    }
+                    printf("hcf16-test %-4s U%d R%d (R %2d a launch): every lane bitwise its lone run: %s\n",
+                           head ? "head" : "sub", U, rows, U * rows, same ? "yes" : "NO  FAIL");
+                    ok = ok && same;
+                }
+            }
+        }
+        ok = devices_idle(ln) && ok;
+        cudaSetDevice(dev0);
+    }
+    printf("hcf16-test: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fn::runtime {
@@ -409,8 +410,8 @@ bool joint_frame::verify(target * const t[], int32_t n, const int32_t d[], const
     nvtx_phase ph("joint.verify.stage");
     staged = false;
     capture_failed_ = false;
-    if (!ready() || n < 2 || n > fn::xchg::max_lanes) {
-        return fail(err, "joint round: no frame, or members outside 2 .. 4");
+    if (!ready() || n < 2 || n > max_members()) {
+        return fail(err, "joint round: no frame, or members outside 2 .. 8 (2 .. 4 with dense FP16 off)");
     }
     // FMS13: any d in 1 .. 4, the same for every member (step_joint admits a lane only at the round's full d); the
     // round's lanes are R = d + 1 rows
@@ -495,8 +496,8 @@ bool joint_frame::front_verify(target * const        t[],
     nvtx_phase ph("joint.front_verify.stage");
     staged          = false;
     capture_failed_ = false;
-    if (!ready() || n < 2 || n > fn::xchg::max_lanes) {
-        return fail(err, "joint front round: no frame, or members outside 2 .. 4");
+    if (!ready() || n < 2 || n > max_members()) {
+        return fail(err, "joint front round: no frame, or members outside 2 .. 8 (2 .. 4 with dense FP16 off)");
     }
     for (int32_t k = 0; k < n; ++k) {
         if (!t[k]->stage_front() || d[k] < 1 || d[k] > model::layer_max_rows - 1 || d[k] != d[0]) {
@@ -575,8 +576,9 @@ bool joint_frame::front_forced(target * const      t[],
     nvtx_phase ph("joint.front_forced.stage");
     staged          = false;
     capture_failed_ = false;
-    if (!ready() || n < 2 || n > fn::xchg::max_lanes || rows < 2 || rows > model::layer_max_rows) {
-        return fail(err, "joint front forced: no frame, members outside 2 .. 4 or rows outside 2 .. 5");
+    if (!ready() || n < 2 || n > max_members() || rows < 2 || rows > model::layer_max_rows) {
+        return fail(err, "joint front forced: no frame, members outside 2 .. 8 (2 .. 4 with dense FP16 off) or rows "
+                         "outside 2 .. 5");
     }
     for (int32_t k = 0; k < n; ++k) {
         if (!t[k]->stage_front()) {
@@ -673,8 +675,9 @@ bool joint_frame::forced(target * const t[],
                          std::string &  err) {
     nvtx_phase ph("joint.forced.stage");
     capture_failed_ = false;
-    if (!ready() || n < 2 || n > fn::xchg::max_lanes || rows < 2 || rows > model::layer_max_rows) {
-        return fail(err, "joint forced: no frame, members outside 2 .. 4 or rows outside 2 .. 5");
+    if (!ready() || n < 2 || n > max_members() || rows < 2 || rows > model::layer_max_rows) {
+        return fail(err, "joint forced: no frame, members outside 2 .. 8 (2 .. 4 with dense FP16 off) or rows outside "
+                         "2 .. 5");
     }
     graph_pair * g = nullptr;
     if (!verify_graphs(t, n, rows, g, err)) {
@@ -724,6 +727,14 @@ bool joint_frame::forced(target * const t[],
 }
 
 // ---- FMU2 (build item 2): the joint draft step ----
+
+std::vector<std::pair<int32_t, int32_t>> joint_frame::draft_groups(int32_t n) {
+    if (n <= model::draft_joint_lanes) {
+        return { { 0, n } };
+    }
+    const int32_t n0 = (n + 1) / 2;
+    return { { 0, n0 }, { n0, n - n0 } };
+}
 
 bool joint_frame::draft_fits(target * const t[], int32_t n) {
     for (int32_t k = 0; k < n; ++k) {
@@ -820,7 +831,7 @@ bool joint_frame::capture_draft(target * const t[], int32_t n, int32_t d, const 
 bool joint_frame::draft(target * const t[], int32_t n, int32_t d, round_result r[], bool ok[], std::string why[],
                         std::string & err) {
     nvtx_phase ph("joint.draft.stage");
-    if (!ready() || n < 2 || n > fn::xchg::max_lanes || d < 1 || d > model::draft_max_steps || !draft_fits(t, n)) {
+    if (!ready() || n < 2 || n > model::draft_joint_lanes || d < 1 || d > model::draft_max_steps || !draft_fits(t, n)) {
         return fail(err, "joint draft: no frame, members outside 2 .. 4, d outside 1 .. 4, mixed pick kinds or mixed "
                          "draft forms");
     }
@@ -1012,7 +1023,7 @@ bool joint_frame::catchup(target * const t[], int32_t n, const int32_t rows[], r
                           std::string why[], std::string & err) {
     nvtx_phase ph("joint.catchup.stage");
     capture_failed_ = false;
-    if (!ready() || n < 2 || n > fn::xchg::max_lanes || !catchup_fits(t, n)) {
+    if (!ready() || n < 2 || n > model::draft_joint_lanes || !catchup_fits(t, n)) {
         return fail(err, "joint catch-up: no frame, members outside 2 .. 4, or mixed draft forms");
     }
     for (int32_t k = 0; k < n; ++k) {

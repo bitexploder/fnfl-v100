@@ -147,7 +147,7 @@ bool attend(int32_t rows, const args & a, void * stream);
 // its first unit of that lane, and the grid barrier orders every lane's units before every finish. A unit's result
 // does not depend on its CTA, so each lane's outputs and cache cells are its attend()'s bitwise. A lane at a refused
 // depth sets its error word (2) and writes nothing; the other lanes run. False, with nothing enqueued, for an argument
-// outside attend()'s contract in any lane, or lanes outside 2 .. 4.
+// outside attend()'s contract in any lane, or lanes outside 2 .. 8.
 bool attend_lanes(int32_t lanes, int32_t rows, const args * a, void * stream);
 
 // the launch's resources on the current device, for the bench and the Result

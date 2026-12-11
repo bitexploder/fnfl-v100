@@ -233,6 +233,37 @@ bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & e
     return true;
 }
 
+bool fnfl_draft_kv_format(const fnfl_config & c, bool target_q8, fnfl_kv_choice & out, std::string & err) {
+    out = fnfl_kv_choice();
+    const std::string & f = c.draft_kv_format;
+    if (!f.empty() && f != "auto" && f != "f16" && f != "q8") {
+        err = "--fnfl-draft-kv-format is auto, f16 or q8, not '" + f + "'";
+        return false;
+    }
+    const bool cached_or_host = c.single_card >= 0 || c.cached_tp || c.kv_host;
+    if (f == "q8" && cached_or_host) {
+        err = "--fnfl-draft-kv-format q8 serves resident TP on two cards only: not with --fnfl-single-card, "
+              "--fnfl-cached-tp or --fnfl-kv-host";
+        return false;
+    }
+    const bool is_auto = f.empty() || f == "auto";
+    out.q8 = is_auto ? (target_q8 && !cached_or_host) : (f == "q8");
+    out.line = is_auto ? (out.q8 ? "q8 (auto: target KV is q8)" : "f16 (auto: target KV is bf16)") : f;
+    return true;
+}
+
+bool fnfl_index_format(const fnfl_config & c, fnfl_index_choice & out, std::string & err) {
+    out = fnfl_index_choice();
+    const std::string & f = c.index_format;
+    if (!f.empty() && f != "f32" && f != "f16") {
+        err = "--fnfl-index-format is f32 or f16, not '" + f + "'";
+        return false;
+    }
+    out.f16 = f == "f16";
+    out.line = f.empty() ? "f32 (default)" : f;
+    return true;
+}
+
 // MXMU1: the two-slot one-card startup ledger: the host's pinned histories, each slot's device classes (its frame and
 // window) and graphs, the engine's classes, the expert cache's bytes and pool, and the free memory. The pool is sized
 // from the free memory after every slot's classes and graphs, so a one-slot launch's pool is larger by slot 1's
@@ -265,9 +296,9 @@ static void startup_ledger_one_card(const fn::model::model & m, const fn::runtim
     }
     for (int32_t s = 0; s < n; ++s) {
         fprintf(stderr,
-                "FNFL: MXMU1 ledger: slot %d: host %.2f MiB (pinned: its whole history: target and draft KV, index "
-                "keys); device %.2f MiB (its frame: GDN state and histories, round and pass, draft round, sampler, "
-                "summaries, draft index; its window: the KV tier and the index key windows); graphs %.1f MiB\n",
+                "FNFL: MXMU1 ledger: slot %d: host %.2f MiB (pinned: its whole history: target and draft KV); device "
+                "%.2f MiB (its frame: GDN state and histories, round and pass, draft round, sampler, index key rings, "
+                "summaries, draft index; its window: the KV tier); graphs %.1f MiB\n",
                 s, double(host[size_t(s)]) / 1048576.0, double(dev[size_t(s)]) / 1048576.0,
                 double(graphs[size_t(s)]) / 1048576.0);
     }
@@ -288,10 +319,10 @@ static void startup_ledger_one_card(const fn::model::model & m, const fn::runtim
 }
 
 fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
-    // refused before anything is read or loaded. MU1: 2..4 slots on resident TP (Config A); the expert-cached
+    // refused before anything is read or loaded. MU1/F16P2: 2..8 slots on resident TP (Config A); the expert-cached
     // configurations and the host KV serve one slot
     const bool cached_cfg = params.config.single_card >= 0 || params.config.cached_tp || params.config.kv_host;
-    // TTTS1: the split (--fnfl-split-layer K) serves 1 to 8 slots on resident TP on each box
+    // TTTS1/F16P2: the split (--fnfl-split-layer K) serves 1 to 16 slots on resident TP on each box
     const int32_t split_k    = params.config.split_layer;
     if (split_k != 0 && (split_k < 2 || split_k > fn::n_layer - 1 || cached_cfg)) {
         err = "--fnfl-split-layer is 2 .. " + std::to_string(fn::n_layer - 1) +
@@ -299,7 +330,7 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
               std::to_string(split_k);
         return nullptr;
     }
-    const int32_t max_slots = split_k != 0 ? fn::runtime::max_split_slots : 4;
+    const int32_t max_slots = split_k != 0 ? fn::runtime::max_split_slots : fn::runtime::max_box_slots;
     if (params.n_parallel < 1 || params.n_parallel > max_slots) {
         err = "FNFL serves 1 to " + std::to_string(max_slots) + " slots" + (split_k != 0 ? " on the split" : "") +
               ": the slot count is " + std::to_string(params.n_parallel) + " (-np / --parallel)";
@@ -335,6 +366,16 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         return nullptr;
     }
     const bool kv_q8 = kvc.q8;
+    fnfl_kv_choice dkvc;
+    if (!fnfl_draft_kv_format(params.config, kv_q8, dkvc, err)) {
+        return nullptr;
+    }
+    const bool draft_kv_q8 = dkvc.q8;
+    fnfl_index_choice idxc;
+    if (!fnfl_index_format(params.config, idxc, err)) {
+        return nullptr;
+    }
+    const bool idx_f16 = idxc.f16;
     fnfl_gguf_meta g;
     if (!fnfl_gguf_read_meta(params.model_path, g, err)) {
         return nullptr;
@@ -417,6 +458,18 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     // SP2's switch: dense (DA-TC) unless the server names sparse
     c.draft.attention = params.config.draft_attention.empty() ? "dense" : params.config.draft_attention;
     c.spec_d = params.config.spec_d;
+    c.cascade_ngram = params.config.cascade_ngram; // J10-T5b
+    c.cascade_cap   = params.config.cascade_cap;
+    c.cascade_mode      = params.config.cascade_mode;      // J10-C (J14: 3 = chain)
+    c.cascade_chain     = params.config.cascade_chain;     // J14 (--fnfl-cascade-chain)
+    c.cascade_chain_min_gen = params.config.cascade_chain_min_gen; // J17 (--fnfl-cascade-chain-min-gen)
+    c.cascade_lead      = params.config.cascade_lead;
+    c.cascade_min_order = params.config.cascade_min_order;
+    c.adaptive_d        = params.config.adaptive_d;        // J12 (adaptive depth, STATUS fnfl-speculative s14)
+    c.adaptive_window   = params.config.adaptive_window;
+    c.adaptive_cooldown = params.config.adaptive_cooldown;
+    c.adaptive_margin   = params.config.adaptive_margin;
+    c.cascade_adaptive  = params.config.cascade_adaptive;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty() ? default_subset : params.config.draft_subset;
     c.eog = params.eog_ids;
@@ -444,9 +497,39 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     lp.n_slots = params.n_parallel; // MU1
     lp.kv_window = sv.kv_window; // ME3: --fnfl-kv-window
     lp.kv_q8 = kv_q8;            // KV8
+    lp.draft_sparse = (c.draft.attention == "sparse"); // KVM1
+    lp.draft_kv_q8 = draft_kv_q8; // KVM1 Stage 2A
+    lp.idx_f16 = idx_f16;         // KVM1 Stage 2B
     lp.pool_cells = pool_cells;
     lp.mmproj       = params.config.mmproj;  // VIS1 Stage B
     c.mmproj        = params.config.mmproj;
+    // VIS1B (Route B): the host route is the whole box's projector only. The split's front borrows the other-reader
+    // arena for the vision work class, and its back runs planes only; the pinned share and its per-image borrow are
+    // designed for the box that embeds alone. fnfl_mmproj_host(): the knob as the engine sees it
+    if (params.config.mmproj_host && !fnfl_mmproj_host(params.config)) {
+        err = "--fnfl-mmproj-host needs --mmproj (it is the projector's residency, not a replacement for it)";
+        return nullptr;
+    }
+    if (params.config.mmproj_host && split_k != 0) {
+        err = "--fnfl-mmproj-host is not for --fnfl-split-layer: the front borrows the other-reader arena and the "
+              "back takes planes only";
+        return nullptr;
+    }
+    if (params.config.mmproj_host_stream && !params.config.mmproj_host) {
+        err = "--fnfl-mmproj-host-stream needs --fnfl-mmproj-host: it stages the host route's per-image borrow";
+        return nullptr;
+    }
+    lp.mmproj_host = fnfl_mmproj_host(params.config);  // VIS1B (Route B)
+    c.mmproj_host  = lp.mmproj_host;
+    c.mmproj_host_stream = fnfl_mmproj_host_stream(params.config);  // VIS1B stream (the staged borrow)
+    c.vision_chunk = params.config.mmproj_host_chunk;
+    // F16P3 (s1): the RAM state cache is the whole box's (the split's pipe carries no blobs)
+    if (params.config.state_cache && split_k != 0) {
+        err = "--fnfl-state-cache is not for --fnfl-split-layer: the split's pipe carries no state blobs";
+        return nullptr;
+    }
+    c.state_cache       = params.config.state_cache && params.config.state_cache_mib != 0;
+    c.state_cache_bytes = params.config.state_cache_mib < 0 ? -1 : int64_t(params.config.state_cache_mib) << 20;
     auto e          = std::make_unique<fnfl_engine>();
     if (split_k != 0) {
         // TTTS1: this box the front: layers 0 .. k - 1 (with the embeddings; the head and the draft are the back's)
@@ -462,8 +545,8 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         c.stage_buf = e->split->buf.slot;
     }
     fprintf(stderr, "FNFL: --fnfl-kv-format %s%s\n", kvc.line.c_str(),
-            kv_q8 ? "; KV8: int8 K and V codes, an FP16 scale a group of 64; the draft KV and index keys BF16/F16"
-                  : "");
+            kv_q8 ? "; KV8: int8 K and V codes, an FP16 scale a group of 64" : "");
+    fprintf(stderr, "FNFL: --fnfl-draft-kv-format %s; --fnfl-index-format %s\n", dkvc.line.c_str(), idxc.line.c_str());
     if (!params.config.ple_table.empty() && !fn::runtime::ple_residency_parse(params.config.ple_table, lp.ple_table)) {
         err = "--fnfl-ple-table is lazy or full, not '" + params.config.ple_table + "'";
         return nullptr;
@@ -512,8 +595,9 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         lo.connect_s = 1800.0;
         lk::set_text(lo.me.commit, sizeof lo.me.commit, params.config.split_commit);
         lk::set_text(lo.me.digest, sizeof lo.me.digest, params.config.split_digest);
-        const std::string settings = st::hello_settings(split_k, params.n_parallel, c.n_ctx_slot, pool_cells, kv_q8,
-                                                        c.spec_d, c.draft.attention, c.eog, !c.mmproj.empty());
+        const std::string settings =
+            st::hello_settings(split_k, params.n_parallel, c.n_ctx_slot, pool_cells, kv_q8, c.spec_d, c.draft.attention,
+                               c.eog, !c.mmproj.empty(), draft_kv_q8, idx_f16);
         lk::set_text(lo.me.model, sizeof lo.me.model,
                      st::hello_files(e->rt.test_model()) + "/" + st::hello_hash(settings));
         lo.me.split = split_k;
@@ -735,10 +819,14 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
         }
         result.n_tokens = out.n_out;
         result.end      = out.end;
-        think_of(engine, slot, result);
+        think_of(engine, slot, result);  // GLFL16 (upstream)
+        result.d        = out.d; // J11-M (0 on the split: group_end's wire record carries no draft stats yet)
+        result.a        = out.a;
         return to_status(out.st);
     }
-    const fnfl_status st = to_status(engine->rt.step(slot, result.tokens, result.n_tokens, result.end));
+    const fnfl_status st = to_status(engine->rt.step(slot, result.tokens, result.n_tokens, result.end, &result.d,
+                                                     &result.a, &result.chain, &result.chain_committed,
+                                                     &result.chain_gated)); // J14 (chain census rides out too; J17: the gate refusal too)
     think_of(engine, slot, result);
     return st;
 }
@@ -746,7 +834,7 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
 fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t n, fnfl_step_result * results,
                             fnfl_status * status, std::string * errors) {
     if (engine == nullptr || slots == nullptr || results == nullptr || status == nullptr || errors == nullptr ||
-        n < 1 || n > 4) {
+        n < 1 || n > fn::runtime::max_box_slots) {
         return FNFL_BAD_REQUEST;
     }
     if (engine->split != nullptr) {
@@ -759,7 +847,7 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         }
         return FNFL_BAD_REQUEST;
     }
-    fn::runtime::joint_step_out out[4];
+    fn::runtime::joint_step_out out[fn::runtime::max_box_slots];
     engine->rt.step_joint(slots, n, out);
     for (int32_t k = 0; k < n; ++k) {
         results[k] = fnfl_step_result();
@@ -768,6 +856,11 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         }
         results[k].n_tokens = out[k].n_out;
         results[k].end      = out[k].end;
+        results[k].d        = out[k].d; // J11-M
+        results[k].a        = out[k].a;
+        results[k].chain    = out[k].chain;            // J14 (chain census)
+        results[k].chain_committed = out[k].chain_committed;
+        results[k].chain_gated     = out[k].chain_gated; // J17 (band gate census)
         status[k]           = to_status(out[k].st);
         errors[k]           = out[k].why;
         think_of(engine, slots[k], results[k]);
@@ -815,6 +908,8 @@ fnfl_status fnfl_step_pipe(fnfl_engine *      engine,
         }
         results[k].n_tokens = out[k].n_out;
         results[k].end = out[k].end;
+        results[k].d = out[k].d; // J11-M (0 on the split until the back's wire record carries the draft stats)
+        results[k].a = out[k].a;
         status[k] = to_status(out[k].st);
         errors[k] = out[k].why;
         think_of(engine, slots[k], results[k]);
@@ -1128,6 +1223,48 @@ fnfl_status fnfl_set_pos_offset(fnfl_engine * engine, int32_t slot, int32_t off)
         return to_status(engine->split->pipe->set_pos_offset(slot, off));
     }
     return engine == nullptr ? FNFL_BAD_REQUEST : to_status(engine->rt.set_pos_offset(slot, off));
+}
+
+int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) {
+    if (engine == nullptr || engine->split != nullptr) {
+        err = "state blob: no engine, or the split (its pipe carries no blobs)";
+        return -1;
+    }
+    return engine->rt.state_bytes(slot, err);
+}
+
+fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err) {
+    if (engine == nullptr || engine->split != nullptr) {
+        err = "state blob: no engine, or the split (its pipe carries no blobs)";
+        return FNFL_NOT_BUILT;
+    }
+    return engine->rt.state_dump(slot, dst, bytes, err) ? FNFL_OK : FNFL_ERROR;
+}
+
+fnfl_status fnfl_state_adopt(fnfl_engine *   engine,
+                             int32_t         slot,
+                             const void *    src,
+                             int64_t         bytes,
+                             const int32_t * pfx,
+                             int64_t         n_pfx,
+                             std::string &   err) {
+    if (engine == nullptr || engine->split != nullptr) {
+        err = "state blob: no engine, or the split (its pipe carries no blobs)";
+        return FNFL_NOT_BUILT;
+    }
+    if (pfx == nullptr || n_pfx < 1) {
+        err = "state adopt: no prefix";
+        return FNFL_BAD_REQUEST;
+    }
+    const fnfl_status st = to_status(engine->rt.state_adopt(slot, src, bytes, std::vector<int32_t>(pfx, pfx + n_pfx)));
+    if (st != FNFL_OK) {
+        err = engine->rt.error();
+    }
+    return st;
+}
+
+int64_t fnfl_state_cache_adopt(fnfl_engine * engine, int32_t slot, const int32_t * tokens, int64_t n_max) {
+    return engine == nullptr || engine->split != nullptr ? 0 : engine->rt.cache_adopt(slot, tokens, n_max);
 }
 
 int32_t fnfl_slot_held(const fnfl_engine * engine, int32_t slot) {

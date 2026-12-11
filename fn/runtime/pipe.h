@@ -32,8 +32,8 @@
 
 namespace fn::runtime::pipe {
 
-constexpr int32_t max_writers = 8;
-constexpr int32_t max_group   = 4;
+constexpr int32_t max_writers = 16;  // F16P2: the split's 16 slots
+constexpr int32_t max_group   = 8;   // F16P2: a joint round's lanes (fn::xchg::max_lanes)
 
 enum class act : int32_t {
     none  = 0,  // nothing to do now (no writer, no front read work)
@@ -54,7 +54,7 @@ struct action {
 
 class core {
   public:
-    // the generating slots now (each 0 .. 7, at most 8): a new one joins the smaller group (at that group's next
+    // the generating slots now (each 0 .. 15, at most 16): a new one joins the smaller group (at that group's next
     // begin); one missing leaves its group once the group is not in flight (one in flight finishes its step first)
     void set_writers(const std::vector<int32_t> & slots);
     // a read on slot has front work (its next chunk, or the rest of one); front_done: the read's front is finished

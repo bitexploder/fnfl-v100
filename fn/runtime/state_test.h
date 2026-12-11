@@ -25,5 +25,5 @@
 //        fnfl-drive state-test mu1 [graph|eager] [DEV0] [DEV1]      (MU1: the multi-slot pool and frames,
 //                                                                    slots_gpu_test.cpp)
 
-// KV8: kv_q8 (the driver's --kv-format q8) runs mu1 at the q8 geometry; the rig's own modes keep no KV
-int fnfl_state_test(int argc, char ** argv, bool kv_q8 = false);
+// KV8/KVM1: kv_q8, draft_kv_q8, idx_f16 run mu1 at the selected KVM1 geometry; the rig's own modes keep no KV
+int fnfl_state_test(int argc, char ** argv, bool kv_q8 = false, bool draft_kv_q8 = false, bool idx_f16 = false);

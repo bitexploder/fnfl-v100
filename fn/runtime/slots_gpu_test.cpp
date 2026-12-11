@@ -130,18 +130,40 @@ struct pooled_part {
     int64_t off = 0, bytes = 0, slice = 0;
 };
 
-bool part_a(int32_t dev0, int32_t dev1, bool q8) {
+bool part_a(int32_t dev0, int32_t dev1, bool q8, bool draft_kv_q8, bool idx_f16) {
     md::model m;
     m.device[0] = dev0;
     m.device[1] = dev1;
-    // np: a slot's logical pages; phys: the pool's (KV8: 25 pages of the 409,600-cell candidate)
-    const int32_t cells = 262144, pc = md::kv_page_cells, np = cells / pc, pool_cells = q8 ? 409600 : cells,
-                  phys = pool_cells / pc;
+    // np: a slot's logical pages; phys: the pool's (KVM1: 30/32/34 pages in Q8 depending on draft_kv_q8 & idx_f16)
+    const int32_t cells = 262144, pc = md::kv_page_cells, np = cells / pc;
+    const int32_t phys_pages = !q8 ? np : (draft_kv_q8 && idx_f16) ? 34 : draft_kv_q8 ? 32 : 30;
+    const int32_t pool_cells = phys_pages * pc, phys = phys_pages;
     md::state_params sp;
     sp.n_cells = cells;
     sp.ple_conv_kernel = 4;
     sp.ple_ngram = 3;
     sp.kv_q8 = q8;
+    sp.draft_kv_q8 = draft_kv_q8;
+    sp.idx_f16 = idx_f16;
+    // KVM1 check: dense draft omits "draft index (SP2)" and "L48 key ring"
+    {
+        md::state_params sp_dense = sp;
+        sp_dense.draft_sparse = false;
+        bool has_sp2 = false, has_l48_ring = false;
+        for (const md::buffer_class & c : md::state_classes(sp_dense)) {
+            if (c.name == "draft index (SP2)") {
+                has_sp2 = true;
+            }
+            if (c.name == "index key rings") {
+                for (const auto & p : c.parts) {
+                    if (p.name == "L48 key ring") {
+                        has_l48_ring = true;
+                    }
+                }
+            }
+        }
+        put("A dense draft omits draft index (SP2) and L48 key ring (KVM1)", !has_sp2 && !has_l48_ring);
+    }
     md::state_params hp = sp;
     hp.n_cells = cells / 2;
     std::vector<md::buffer_class> full, half;
@@ -154,14 +176,16 @@ bool part_a(int32_t dev0, int32_t dev1, bool q8) {
     }
     md::kv_pool pool;
     std::string err;
-    if (!put(q8 ? "A pool init (q8: 25 pages a card, 4 slots of 16 logical pages)"
-                : "A pool init (16 pages a card, 4 slots)",
-             pool.init(m, full, half, 4, cells, pc, err, pool_cells), err)) {
+    const std::string init_lbl = "A pool init (" + std::to_string(phys) + " pages a card, 4 slots of " +
+                                 std::to_string(np) + " logical pages)";
+    if (!put(init_lbl.c_str(), pool.init(m, full, half, 4, cells, pc, err, pool_cells), err)) {
         return false;
     }
     for (const std::string & l : pool.ledger()) {
         printf("state-test mu1: %s\n", l.c_str());
     }
+    put("A kv_pool fixed tails are 0 / 0 MiB (KVM1)", pool.fixed_bytes(0) == 0 && pool.fixed_bytes(1) == 0,
+        std::to_string(pool.fixed_bytes(0)) + " / " + std::to_string(pool.fixed_bytes(1)) + " B");
     // the per-cell parts on each card
     std::vector<pooled_part> parts[2];
     for (size_t k = 0; k < full.size(); ++k) {
@@ -211,15 +235,19 @@ bool part_a(int32_t dev0, int32_t dev1, bool q8) {
     put("A one slot maps all 16 pages: the last logical cell, cell 0 and every page boundary of every part", reach,
         std::to_string(written) + " ranges on both cards" + (ok ? "" : ": " + err));
     if (q8) {
-        // KV8: the pool beyond one slot's range: slot 3 takes the 9 pages slot 0 leaves and reaches its last cell
-        // and every page boundary there (physical pages 16 .. 24), and the pool is then full
-        ok = pool.ensure(3, int64_t(phys - np) * pc, err);
-        bool beyond = ok && pool.pages().mapped(3) == phys - np && pool.pages().free_pages() == 0 &&
-                      pool.pages().physical(3, 0) == np && pool.pages().physical(3, phys - np - 1) == phys - 1;
+        // KV8/KVM1: the pool beyond one slot's range (30..34 pages): slot 3 takes up to np (16) pages, and if
+        // phys > 2 * np (Stage 2B: 34 pages), slot 2 takes the remaining phys - 2 * np pages so the pool is full
+        const int32_t s3_want = std::min(phys - np, np);
+        const int32_t s2_want = std::max(phys - 2 * np, 0);
+        ok = pool.ensure(3, int64_t(s3_want) * pc, err) &&
+             (s2_want == 0 || pool.ensure(2, int64_t(s2_want) * pc, err));
+        bool beyond = ok && pool.pages().mapped(3) == s3_want && pool.pages().mapped(2) == s2_want &&
+                      pool.pages().free_pages() == 0 && pool.pages().physical(3, 0) == np &&
+                      pool.pages().physical(3, s3_want - 1) == np + s3_want - 1;
         for (int32_t c = 0; c < 2 && beyond; ++c) {
             for (const pooled_part & pp : parts[c]) {
                 uint8_t * base = pool.base(3, pp.cls, c) + pp.off;
-                for (int32_t j = 1; j <= phys - np && beyond; ++j) {
+                for (int32_t j = 1; j <= s3_want && beyond; ++j) {
                     const int64_t o = int64_t(j) * pp.slice - 32;
                     const std::vector<uint8_t> v = pattern(0x7700 + uint64_t(o) + uint64_t(c) * 3, 32);
                     std::vector<uint8_t> got;
@@ -227,8 +255,9 @@ bool part_a(int32_t dev0, int32_t dev1, bool q8) {
                 }
             }
         }
-        put("A q8: a second slot takes the pool's 9 pages past one slot's range (cells 262,144 .. 409,599 of the "
-            "pool) and reaches each; the pool is then full",
+        put(("A q8: other slots take the pool's " + std::to_string(phys - np) +
+             " pages past one slot's range and reach each; the pool is then full")
+                .c_str(),
             beyond, ok ? "" : err);
     }
     // A3: a second slot's reservation fails with nothing taken
@@ -252,8 +281,8 @@ bool part_a(int32_t dev0, int32_t dev1, bool q8) {
         }
         put("A the peer card reads a mapped range (access granted to both)", p);
     }
-    // A5: trimmed to 3 pages, the kept pages' bytes stay (KV8: slot 3's pages returned first)
-    ok = (!q8 || pool.trim(3, 0, err)) && pool.trim(0, int64_t(3) * pc, err);
+    // A5: trimmed to 3 pages, the kept pages' bytes stay (KV8/KVM1: slots 3 and 2 returned first)
+    ok = (!q8 || (pool.trim(3, 0, err) && pool.trim(2, 0, err))) && pool.trim(0, int64_t(3) * pc, err);
     bool kept = ok && pool.pages().mapped(0) == 3 && pool.pages().free_pages() == phys - 3;
     for (int32_t c = 0; c < 2 && kept; ++c) {
         for (const pooled_part & pp : parts[c]) {
@@ -323,8 +352,9 @@ bool same_bytes(const seeded & s) {
 // arriving mid-chunk (writers' 1-layer groups, the chunk's end and finish their own steps, then lone), P's staging of
 // the reader to follow (its tags dropped when the read is cancelled and the slot reads again) and the other-reader lane
 // taking a staged chunk on the cards
-void part_b_fmu1(rt::engine & e, const rt::request_options & ro, const std::vector<int32_t> & p300,
+void part_b_fmu1(rt::engine & e, rt::request_options ro, const std::vector<int32_t> & p300,
                  const std::vector<int32_t> & p9000) {
+    ro.max_tokens = 1024; // B10 runs 50+ writer steps beside a 9,000-token chunk at d = 4
     rt::prefiller & pf = e.prefill_driver();
     int32_t np = 0, pend = -1;
     for (int32_t s = 0; s < 4; ++s) {
@@ -375,9 +405,12 @@ void part_b_fmu1(rt::engine & e, const rt::request_options & ro, const std::vect
         const rt::read_status a = one ? e.read_step(s, 1, rt::read_mode::lone) : rt::read_status::error;
         const rt::read_info r0 = info(s);
         const rt::read_status b = one ? e.read_step(s, 1, rt::read_mode::lone) : rt::read_status::error;
+        const rt::read_status c =
+            one && b == rt::read_status::chunk_done ? e.read_step(s, 1, rt::read_mode::lone) : b;
         const rt::read_info r1 = info(s);
+        const int32_t want_g = b == rt::read_status::chunk_done ? 3 : 2;
         one = one && a == rt::read_status::chunk_done && r0.layers == 48 && r0.groups_done == 1 &&
-              b == rt::read_status::done && r1.groups_done == 2 && r1.steps == 2 && history_is(s, p9000) &&
+              c == rt::read_status::done && r1.groups_done == want_g && r1.steps == want_g && history_is(s, p9000) &&
               steps(s, 2) && e.release_slot(s) == rt::run_status::ok;
         got += (got.empty() ? "" : ", ") + std::string("slot ") + std::to_string(s) + (one ? " ok" : " FAIL");
         ok = ok && one;
@@ -412,6 +445,9 @@ void part_b_fmu1(rt::engine & e, const rt::request_options & ro, const std::vect
     const rt::read_info w2 = info(1);
     st = ok ? e.read_step(1, 1, rt::read_mode::lone) : rt::read_status::error;
     const rt::read_info w3 = info(1);
+    if (ok && st == rt::read_status::chunk_done) {
+        st = e.read_step(1, 1, rt::read_mode::lone); // BG3: final 1-token chunk after L-1 checkpoint
+    }
     const bool chunk1 = ok && w2.layers == 1 && w2.groups_done == 51 && st == rt::read_status::done &&
                         w3.groups_done == 49 + 49 && history_is(1, p9000) && steps(1, 1) && steps(0, 1);
     put("B FMU1 writers beside a reader: 1-layer groups, the chunk's end and finish their own steps; lone once they "
@@ -489,7 +525,7 @@ void part_b_fmu1(rt::engine & e, const rt::request_options & ro, const std::vect
     const int64_t short_job = info(1).job;
     const bool staged2 = ok && stage(0, 1, short_job, 0);
     st = rt::read_status::yielded;
-    while (staged2 && st == rt::read_status::yielded) {
+    while (staged2 && (st == rt::read_status::yielded || st == rt::read_status::chunk_done)) {
         st = e.read_step(1, 4);
     }
     const bool lane1 = staged2 && st == rt::read_status::done && pf.staged(short_job, 0) < 0 && e.lane_owner(1) < 0 &&
@@ -753,8 +789,9 @@ bool cu_regions(md::model & m, int32_t slot, std::vector<cu_region> & out) {
                           {"round and pass (TG1)", "hidden carry (FC-HEAD3, B <= 5)"},
                           {"round and pass (TG1)", "embedding boundary (B <= 5)"},
                           {"draft KV (F16)", nullptr},
-                          {"draft index (SP2)", "L48 keys"},
-                          {"draft index (SP2)", "L48 summaries"}};
+                          {"index key rings", "L48 key ring"},
+                          {m.idx_f16 ? "target index keys and summaries" : "draft index (SP2)",
+                           m.idx_f16 ? "index summaries (f16)" : "L48 summaries"}};
     for (const want & w : wants) {
         const md::reserved_class * rc = m.state_class(w.cls);
         if (rc == nullptr) {
@@ -1199,7 +1236,7 @@ bool part_b(const fnfl_target_args & a,
     ok = ok && e.truncate(2, 0) == rt::run_status::ok && e.read_begin(2, p300.data(), 300, 0, np) == 0 &&
          e.read_step(2, 1) == rt::read_status::yielded && e.lane_owner(1) == 2 && e.lane_owner(0) == 1;
     st = rt::read_status::yielded;
-    while (ok && st == rt::read_status::yielded) {
+    while (ok && (st == rt::read_status::yielded || st == rt::read_status::chunk_done)) {
         st = e.read_step(2, 4);
     }
     const bool nested = ok && st == rt::read_status::done && e.lane_owner(1) < 0 && e.lane_owner(0) == 1;
@@ -1602,11 +1639,14 @@ int fnfl_state_test_mu1(const std::string & run,
                         int32_t             dev0,
                         int32_t             dev1,
                         bool                kv_q8,
+                        bool                draft_kv_q8,
+                        bool                idx_f16,
                         const std::string & nodes,
                         bool                x16,
                         int32_t             spec_d) {
     g_fail = 0;
-    printf("state-test mu1: KV format %s; joint X-A/X-F 16-bit %s; d %d\n", kv_q8 ? "q8 (KV8)" : "bf16",
+    printf("state-test mu1: KV format %s, draft KV %s, idx %s; joint X-A/X-F 16-bit %s; d %d\n",
+           kv_q8 ? "q8 (KV8)" : "bf16", draft_kv_q8 ? "q8" : "f16", idx_f16 ? "f16" : "f32",
            x16 ? "on" : "off", spec_d);
     // read (FMU1): part B's engine and its FMU1 read-job cases alone, eagerly (Compute Sanitizer's run)
     const bool read_only = run == "read";
@@ -1618,10 +1658,12 @@ int fnfl_state_test_mu1(const std::string & run,
     // eagerly (phased); nodes: the joint catch-up graphs' node lists there
     const bool catchup_only = run == "catchup" || run == "catchup-eager";
     if (!read_only && !joint_only && !catchup_only) {
-        part_a(dev0, dev1, kv_q8);
+        part_a(dev0, dev1, kv_q8, draft_kv_q8, idx_f16);
     }
     fnfl_target_args a;
     a.kv_q8 = kv_q8;
+    a.draft_kv_q8 = draft_kv_q8;
+    a.idx_f16 = idx_f16;
     part_b(a, run == "eager" || read_only || joint_eager || run == "catchup-eager", read_only, joint_only,
            run == "joint-san", catchup_only, nodes, x16, spec_d);
     printf("state-test mu1: %s\n", g_fail == 0 ? "PASS" : "FAIL");

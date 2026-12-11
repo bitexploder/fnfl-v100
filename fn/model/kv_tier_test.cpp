@@ -34,13 +34,6 @@ constexpr int32_t NH = 12;
 constexpr int32_t QS = 512;
 constexpr int32_t a_target = 5; // the tracked QSA layer (layer 23)
 constexpr int32_t a_draft = md::kv_tier::draft_attn;
-constexpr int32_t KD = qs::head_dim; // ME6: a raw index key's values
-
-// ME6: the tracked target key layer of card c (the keys live on the owner): a_target on its owner, a_target - 1 on
-// the other card; slot 1 the draft (both cards)
-int32_t key_layer(int32_t c, int32_t k) {
-    return k == 1 ? a_draft : (c == a_target % 2 ? a_target : a_target - 1);
-}
 
 bool cuda_ok(cudaError_t e, const char * what) {
     return fn::test::cuda_ok(e, "kv-tier-test", what);
@@ -218,18 +211,6 @@ struct world {
     bool graph_arm = false;
     checks ckg;
     int64_t graph_rounds = 0, graph_gathered_rounds = 0;
-    // ME6: the raw index keys: the resident key cache of the tracked key layers [card][0 target, 1 draft], the
-    // summaries each arm pools [card][layer][arm] (0 resident, 1 tier, 2 tier in graph mode), the new cells' F32 keys
-    std::unique_ptr<dev<uint16_t>> rkey[2][2];
-    std::unique_ptr<dev<float>> sums[2][2][3];
-    shared_dev<float> ik{size_t(qs::prompt_max_rows) * KD}, ikn{KD};
-    int64_t key_rounds = 0, key_blocks = 0, key_prompt_blocks = 0, key_moved_rounds = 0;
-    bool key_control_run = false;
-    // ME6: arm 2's captured graphs [card][layer][rows] (one summary_update each, captured at first use with the
-    // window's base and the device word), the window start at capture, and the replays at another window start
-    cudaGraphExec_t key_exec[2][2][qs::max_rows + 1] = {};
-    int64_t key_exec_lo[2][2][qs::max_rows + 1] = {};
-    int64_t key_graph_replays = 0, key_graph_moved = 0;
 
     uint16_t * ref(int32_t c, int32_t which, bool v) const { return (v ? rv : rk)[c][which]->p; }
 };
@@ -255,9 +236,7 @@ bool build(world & w, int32_t dev_id, int32_t n_cells, int32_t window, bool two_
     sp.kv_window = window;
     std::string err;
     for (const md::buffer_class & plan : md::state_classes(sp)) {
-        if (plan.name != "target KV (K0)" && plan.name != "draft KV (F16)" && plan.name != "KV tier (ME1)" &&
-            plan.name != "index key windows (ME6)" && plan.name != "target index keys (ME6)" &&
-            plan.name != "draft index keys (ME6)") {
+        if (plan.name != "target KV (K0)" && plan.name != "draft KV (F16)" && plan.name != "KV tier (ME1)") {
             continue;
         }
         auto rc = std::make_unique<md::reserved_class>();
@@ -298,34 +277,13 @@ bool build(world & w, int32_t dev_id, int32_t n_cells, int32_t window, bool two_
             }
         }
     }
-    const size_t sb = qs::summary_bytes(qs::blocks_complete(n_cells));
-    for (int32_t c = 0; c < 2; ++c) {
-        if (!w.on(c)) { return false; }
-        for (int32_t k = 0; k < 2; ++k) {
-            w.rkey[c][k] = std::make_unique<dev<uint16_t>>(size_t(n_cells) * KD);
-            if (w.rkey[c][k]->p == nullptr ||
-                !cuda_ok(cudaMemset(w.rkey[c][k]->p, 0, size_t(n_cells) * KD * 2), "zero")) {
-                return false;
-            }
-            for (auto & a : w.sums[c][k]) {
-                a = std::make_unique<dev<float>>(sb / 4);
-                if (a->p == nullptr || !cuda_ok(cudaMemset(a->p, 0, sb), "zero")) {
-                    return false;
-                }
-            }
-        }
-    }
     rng r{77};
-    std::vector<float> qn(HD), kn(HD), ikn(KD);
+    std::vector<float> qn(HD), kn(HD);
     for (int32_t i = 0; i < HD; ++i) {
         qn[size_t(i)] = r.uniform(0.5f, 1.5f);
         kn[size_t(i)] = r.uniform(0.5f, 1.5f);
     }
-    for (float & x : ikn) {
-        x = r.uniform(0.5f, 1.5f);
-    }
-    return w.qfull.p && w.aws.p && w.part.p && w.ik.p && put(w.qn.p, qn, w.st) && put(w.kn.p, kn, w.st) &&
-           put(w.ikn.p, ikn, w.st) &&
+    return w.qfull.p && w.aws.p && w.part.p && put(w.qn.p, qn, w.st) && put(w.kn.p, kn, w.st) &&
            cuda_ok(cudaMemsetAsync(w.aws.p, 0, at::workspace_bytes(), w.st), "workspace") &&
            cuda_ok(cudaStreamSynchronize(w.st), "setup");
 }
@@ -357,166 +315,6 @@ void random_inputs(world & w, rng & r, int32_t rows, std::vector<float> & qfull,
         x = r.uniform(-2.0f, 2.0f);
     }
     (void) w;
-}
-
-// ME6: blocks b0 .. b1 - 1 of two tiled summary buffers, bitwise
-bool same_blocks(world & w, const float * x, const float * y, int32_t b0, int32_t b1) {
-    if (b1 <= b0) {
-        return true;
-    }
-    const size_t tile = size_t(qs::n_chunk) * qs::tile_blocks * 4; // floats a tile
-    const size_t t0 = size_t(b0 / qs::tile_blocks), t1 = size_t((b1 - 1) / qs::tile_blocks) + 1;
-    std::vector<float> a, b;
-    if (!get(a, x + t0 * tile, (t1 - t0) * tile, w.st) || !get(b, y + t0 * tile, (t1 - t0) * tile, w.st)) {
-        return false;
-    }
-    for (int32_t blk = b0; blk < b1; ++blk) {
-        const size_t base = (size_t(blk / qs::tile_blocks) - t0) * tile + size_t(blk % qs::tile_blocks) * 4;
-        for (int32_t e = 0; e < KD; ++e) {
-            const size_t i = base + size_t(e / 4) * qs::tile_blocks * 4 + size_t(e % 4);
-            if (std::memcmp(&a[i], &b[i], 4) != 0) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-std::vector<float> random_ik(rng & r, int64_t rows) {
-    std::vector<float> v(size_t(rows) * KD);
-    for (float & x : v) {
-        x = r.uniform(-2.0f, 2.0f);
-    }
-    return v;
-}
-
-// ME6: arm 2's update replayed from its captured graph (captured on first use: the window's base and the device word,
-// so a replay after a window move reads the new window start from the word)
-bool key_graph(world & w, int32_t c, int32_t k, int32_t rows, const qs::round_update_args & ua) {
-    cudaGraphExec_t & ex = w.key_exec[c][k][rows];
-    if (ex == nullptr) {
-        cudaGraph_t g = nullptr;
-        if (!cuda_ok(cudaStreamBeginCapture(w.st, cudaStreamCaptureModeThreadLocal), "capture")) {
-            return false;
-        }
-        const bool launched = qs::summary_update(ua, w.st);
-        if (!cuda_ok(cudaStreamEndCapture(w.st, &g), "capture") || !launched ||
-            !cuda_ok(cudaGraphInstantiate(&ex, g, 0), "instantiate")) {
-            if (g != nullptr) {
-                cudaGraphDestroy(g);
-            }
-            return false;
-        }
-        cudaGraphDestroy(g);
-        w.key_exec_lo[c][k][rows] = w.tier.lo();
-    }
-    ++w.key_graph_replays;
-    w.key_graph_moved += w.tier.lo() != w.key_exec_lo[c][k][rows] ? 1 : 0;
-    return cuda_ok(cudaGraphLaunch(ex, w.st), "replay");
-}
-
-// ME6: the round form of summary_update on card c's tracked key layer k (0 target, 1 draft) at the slot's n (the
-// device depth word set by the caller): the new cells' keys written and the blocks they complete pooled, on the
-// resident keys (arm 0), through the tier's window (arm 1, eager) and in graph mode with the window's word (arm 2, a
-// replay of a captured graph: key_graph), each into its own summaries; the pooled blocks compared bitwise against
-// arm 0. control: the window's copy of the first cell of the block the round completes is changed for the tier's arms
-// (and restored), and the summaries must differ
-bool key_round(world & w, rng & r, int32_t k, int32_t rows, bool control = false) {
-    const int64_t N = w.n;
-    const int32_t b0 = int32_t(N / qs::ratio), b1 = int32_t((N + rows) / qs::ratio);
-    const bool ctl = control && b1 > b0 && N % qs::ratio != 0;
-    bool ok = true;
-    for (int32_t c = 0; c < 2 && ok; ++c) {
-        if (!w.on(c)) { return false; }
-        const int32_t a = key_layer(c, k);
-        ok = put(w.ik.p, random_ik(r, rows), w.st);
-        for (int32_t arm = 0; arm < (w.graph_arm ? 3 : 2) && ok; ++arm) {
-            w.tier.set_graph(arm == 2);
-            qs::round_update_args ua;
-            ua.keys = arm == 0 ? w.rkey[c][k]->p : w.tier.keys(c, a);
-            ua.shift = arm == 0 ? nullptr : w.tier.shift(c);
-            ua.k_norm = w.ikn.p;
-            ua.summaries = w.sums[c][k][arm]->p;
-            ua.rope = qs::model_rope();
-            ua.ik = w.ik.p;
-            ua.depth = w.depth.p;
-            ua.rows = rows;
-            ua.max_cells = w.n_cells;
-            w.tier.set_graph(false);
-            uint16_t * cell = w.tier.keys(c, a) + (N / qs::ratio * qs::ratio) * KD; // eager: the window's cell
-            uint16_t kept = 0;
-            if (arm >= 1 && ctl) {
-                const uint16_t bad = fn::quant::f32_to_bf16(64.0f);
-                ok = cuda_ok(cudaMemcpyAsync(&kept, cell, 2, cudaMemcpyDeviceToHost, w.st), "control") &&
-                     cuda_ok(cudaStreamSynchronize(w.st), "control") &&
-                     cuda_ok(cudaMemcpyAsync(cell, &bad, 2, cudaMemcpyHostToDevice, w.st), "control");
-            }
-            ok = ok && (arm == 2 ? key_graph(w, c, k, rows, ua) : qs::summary_update(ua, w.st)) &&
-                 cuda_ok(cudaStreamSynchronize(w.st), "key round");
-            if (arm >= 1 && ctl) {
-                ok = ok && cuda_ok(cudaMemcpyAsync(cell, &kept, 2, cudaMemcpyHostToDevice, w.st), "control") &&
-                     cuda_ok(cudaStreamSynchronize(w.st), "control");
-            }
-        }
-        const std::string at = " at " + std::to_string(N) + " B " + std::to_string(rows) + " card " +
-                               std::to_string(c) + (k == 0 ? " target" : " draft") + " lo " +
-                               std::to_string(w.tier.lo());
-        if (control) {
-            if (ctl) {
-                w.ck.check(ok && !same_blocks(w, w.sums[c][k][0]->p, w.sums[c][k][1]->p, b0, b1),
-                           "key control round (a changed window key detected)" + at);
-                if (w.graph_arm) {
-                    w.ckg.check(ok && !same_blocks(w, w.sums[c][k][0]->p, w.sums[c][k][2]->p, b0, b1),
-                                "graph form: key control round" + at);
-                }
-                w.key_control_run = true;
-            }
-            continue;
-        }
-        w.ck.check(ok && same_blocks(w, w.sums[c][k][0]->p, w.sums[c][k][1]->p, b0, b1), "key round" + at);
-        if (w.graph_arm) {
-            w.ckg.check(ok && same_blocks(w, w.sums[c][k][0]->p, w.sums[c][k][2]->p, b0, b1),
-                        "graph form: key round" + at);
-        }
-    }
-    if (!control) {
-        ++w.key_rounds;
-        w.key_blocks += b1 - b0;
-        w.key_moved_rounds += w.tier.lo() > 0 && b1 > b0 ? 1 : 0;
-    }
-    return ok;
-}
-
-// ME6: a prompt piece's keys (as the prompt path: at most one chunk, staged once, in two halves) for card c's tracked
-// key layer k at cells start .. start + rows - 1: resident (qsp_keys and the cache-form pooling on the resident keys)
-// and through the tier's key staging and write-back; the pooled blocks compared bitwise
-bool key_prompt(world & w, rng & r, int32_t c, int32_t k, int64_t start, int64_t rows, std::string & err) {
-    const int32_t a = key_layer(c, k);
-    bool ok = w.tier.stage_keys(c, a, start, rows, w.st, err);
-    const int64_t h0 = std::min<int64_t>(rows, qs::prompt_max_rows);
-    const int64_t half[2] = {h0, rows - h0};
-    int64_t at = start;
-    for (int32_t h = 0; h < 2 && ok; ++h) {
-        if (half[h] == 0) {
-            continue;
-        }
-        const int32_t n = int32_t(half[h]), b0 = int32_t(at / qs::ratio), b1 = int32_t((at + n) / qs::ratio);
-        ok = put(w.ik.p, random_ik(r, n), w.st);
-        for (int32_t arm = 0; arm < 2 && ok; ++arm) {
-            uint16_t * keys = arm == 0 ? w.rkey[c][k]->p : w.tier.stage_keys_ptr(c);
-            qs::update_args ua = {keys, w.ikn.p, w.sums[c][k][arm]->p, b0, b1 - b0, qs::model_rope()};
-            ok = qs::qsp_keys(n, int32_t(at), w.ik.p, keys, w.n_cells, w.st) &&
-                 (b1 == b0 || qs::summary_update(ua, w.st)) &&
-                 (arm == 0 || w.tier.write_back_keys(c, a, at, n, w.st, err)) &&
-                 cuda_ok(cudaStreamSynchronize(w.st), "key prompt");
-        }
-        w.ck.check(ok && same_blocks(w, w.sums[c][k][0]->p, w.sums[c][k][1]->p, b0, b1),
-                   "key prompt at " + std::to_string(at) + " rows " + std::to_string(n) + " card " +
-                       std::to_string(c) + (k == 0 ? " target" : " draft"));
-        w.key_prompt_blocks += b1 - b0;
-        at += n;
-    }
-    return ok;
 }
 
 // a target verify round of rows at the slot's n: attend on the resident cache and through the tier, each card.
@@ -607,7 +405,6 @@ bool target_round(world & w, rng & r, int32_t rows, bool control = false) {
                                                     std::to_string(lo));
         }
     }
-    ok = ok && key_round(w, r, 0, rows, control); // ME6: the target's index keys of the same round
     if (lo > 0) {
         ++w.gathered_rounds;
     }
@@ -783,7 +580,7 @@ bool catchup(world & w, rng & r, int32_t rows) {
             w.ckg.check(ok && o[0].err == o[2].err, "graph form: catch-up at " + std::to_string(N));
         }
     }
-    return ok && key_round(w, r, 1, rows); // ME6: the draft index's keys of the catch-up
+    return ok;
 }
 
 // a prompt chunk of n rows at the slot's n in two halves: the target layer through the staging (checked against the
@@ -824,11 +621,6 @@ bool prompt_chunk(world & w, rng & r, int64_t rows) {
             ok = ok && put(w.ref(c, 1, false) + at * HD, dk, w.st) && put(w.ref(c, 1, true) + at * HD, dv, w.st) &&
                  cuda_ok(cudaStreamSynchronize(w.st), "half");
             at += half[h];
-        }
-        // ME6: the index keys, target and draft, in the prompt path's chunks
-        for (int64_t p0 = N; p0 < N + rows && ok; p0 += md::prefill_stage_rows) {
-            const int64_t n = std::min<int64_t>(N + rows - p0, md::prefill_stage_rows);
-            ok = key_prompt(w, r, c, 0, p0, n, err) && key_prompt(w, r, c, 1, p0, n, err);
         }
     }
     if (!ok && !err.empty()) {
@@ -876,16 +668,6 @@ bool state_check(world & w, const std::string & when) {
             if (ok && !eq) {
                 print_diff("K", rk.data(), w.tier.host_k(c, a), w.n, HD);
                 print_diff("V", rv.data(), w.tier.host_v(c, a), w.n, HD);
-            }
-            // ME6: the tracked key layer's host keys
-            std::vector<uint16_t> rkey;
-            ok = ok && get(rkey, w.rkey[c][k]->p, size_t(w.n) * KD, w.st);
-            const uint16_t * hk = w.tier.host_keys(c, key_layer(c, k));
-            const bool keq = ok && hk != nullptr && std::memcmp(rkey.data(), hk, rkey.size() * 2) == 0;
-            w.ck.check(keq, "host keys below " + std::to_string(w.n) + " (" + when + ") card " + std::to_string(c) +
-                                (k == 0 ? " target" : " draft"));
-            if (ok && hk != nullptr && !keq) {
-                print_diff("keys", rkey.data(), hk, w.n, KD);
             }
         }
     }
@@ -999,27 +781,10 @@ int fnfl_kv_tier_test(int device, const std::string & mode) {
     ok = ok && w.tier.read_counters(err);
     printf("kv-tier-test: slot at %lld cells; %lld target rounds with gathers; %s\n", (long long)w.n,
            (long long)w.gathered_rounds, w.tier.counters_text().c_str());
-    printf("kv-tier-test: index keys (ME6): %lld rounds (%lld pooling with the window above cell 0), %lld blocks "
-           "pooled in rounds, %lld in prompts; key control %s; captured key graphs replayed %lld times, %lld at "
-           "another window start than their capture's\n",
-           (long long)w.key_rounds, (long long)w.key_moved_rounds, (long long)w.key_blocks,
-           (long long)w.key_prompt_blocks, w.key_control_run ? "run" : "NOT RUN", (long long)w.key_graph_replays,
-           (long long)w.key_graph_moved);
     printf("kv-tier-test: %lld checks, %lld failed\n", (long long)w.ck.n, (long long)w.ck.failed);
     const bool pass = ok && w.ck.failed == 0 && w.gathered_rounds > 0 && w.tier.count().rebuilds > 2 &&
-                      w.ckg.n > 0 && w.ckg.failed == 0 && w.graph_gathered_rounds > 0 && w.key_control_run &&
-                      w.key_moved_rounds > 0 && w.key_graph_moved > 0;
+                      w.ckg.n > 0 && w.ckg.failed == 0 && w.graph_gathered_rounds > 0;
     printf("kv-tier-test: %s\n", pass ? "PASS" : "FAILED");
-    for (int32_t c = 0; c < 2; ++c) {
-        cuda_ok(cudaSetDevice(w.m.device[c]), "destroy graph device");
-        for (auto & layer : w.key_exec[c]) {
-            for (cudaGraphExec_t ex : layer) {
-                if (ex != nullptr) {
-                    cudaGraphExecDestroy(ex);
-                }
-            }
-        }
-    }
     for (int32_t c = 0; c < 2; ++c) {
         cuda_ok(cudaSetDevice(w.m.device[c]), "destroy stream device");
         cuda_ok(cudaStreamDestroy(w.streams[c]), "destroy stream");

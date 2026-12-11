@@ -5,6 +5,29 @@
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 
+# FNFL: the engine resolves driver entry points with cudaGetDriverEntryPointByVersion (fn/model/kv_pool.cpp,
+# fn/runtime/cache_util.cpp, fn/runtime/target.cpp), an API introduced in the CUDA 12.5 runtime. Check the headers
+# this build actually selected rather than the toolkit CMake happened to find, so that a host with older cudart stops
+# here with the reason instead of dying mid-compile on an undeclared identifier.
+include(CheckCXXSourceCompiles)
+set(_fnfl_saved_required_includes ${CMAKE_REQUIRED_INCLUDES})
+list(APPEND CMAKE_REQUIRED_INCLUDES ${CUDAToolkit_INCLUDE_DIRS})
+check_cxx_source_compiles([[
+#include <cuda_runtime.h>
+#if !defined(CUDART_VERSION) || CUDART_VERSION < 12050
+#error "cudart headers older than 12.5"
+#endif
+int main() { return 0; }
+]] FNFL_HAS_CUDART_125)
+set(CMAKE_REQUIRED_INCLUDES ${_fnfl_saved_required_includes})
+if(NOT FNFL_HAS_CUDART_125)
+    message(FATAL_ERROR
+        "FNFL needs CUDA runtime headers 12.5 or newer: cudaGetDriverEntryPointByVersion is not declared in the "
+        "headers this build selected. Install a newer cudart, or point the build at headers you already have, e.g. "
+        "-DCMAKE_CXX_FLAGS=\"-isystem /path/to/cudart-12.8/include\" "
+        "-DCUDA_cudart_LIBRARY=/path/to/cudart-12.8/lib/libcudart.so.")
+endif()
+
 set(FNFL_WARNINGS -Wall -Wextra)
 
 function(fnfl_target_flags target)
@@ -98,10 +121,17 @@ add_library(fnfl-runtime STATIC
     runtime/page_cache.h
     runtime/ple_host.cpp
     runtime/ple_host.h
+    runtime/ck_pool.cpp
+    runtime/ck_pool.h
     runtime/prefill.cpp
     runtime/prefill.h
     runtime/runtime.cpp
     runtime/runtime.h
+    runtime/state_blob.cpp
+    runtime/state_blob.h
+    runtime/state_cache.cpp
+    runtime/state_cache.h
+    runtime/state_cache_test.cpp
     runtime/target.cpp
     runtime/target.h
     runtime/think_budget.cpp
@@ -171,6 +201,26 @@ add_dependencies(fnfl-link fnfl-check-includes)
 # test hooks compiled in (FNFL_LIFETIME, FNFL_TEST_HOOKS; never in serving). FNFL_SANITIZE on its own build directory:
 # address (ASan + UBSan, use-after-scope and use-after-return instrumented) or thread (TSan)
 set(FNFL_SANITIZE "" CACHE STRING "fnfl-safety's sanitizer: address, thread or empty")
+# J12: the adaptive-depth controller's CPU-only unit test (no GPU, no model, no llama libs: the policy
+# core is header-only pure integer logic, fn/runtime/adaptive_depth.h). Streams calibrated from the live
+# soak (out/20261203-live-soak/soak.json) and the census §6 marginals; generated table, see
+# tools/adaptive-sim/gen_test.py
+add_executable(fnfl-adaptive-test EXCLUDE_FROM_ALL
+    runtime/adaptive_depth_test.cpp
+    runtime/adaptive_depth.h
+)
+target_include_directories(fnfl-adaptive-test PRIVATE "${CMAKE_SOURCE_DIR}")  # the test includes by repo-root path
+
+# J14: the cascade CHAIN mode 3's CPU-only regression test (no GPU, no model, no llama libs: the chain half and
+# the gate table are header-only; docs/J14-mode3-chain.md's seven invariants, incl. the take-1 wiring guard
+# driving fnfl_arm_cascade_chain, the real arming helper engine init and every cascade hook call use)
+add_executable(fnfl-chain-test EXCLUDE_FROM_ALL
+    runtime/cascade_chain_test.cpp
+    runtime/cascade_chain.h
+    runtime/cascade_ngram.h
+)
+target_include_directories(fnfl-chain-test PRIVATE "${CMAKE_SOURCE_DIR}")  # the test includes by repo-root path
+
 add_executable(fnfl-safety EXCLUDE_FROM_ALL
     tools/fnfl_safety.cpp
     xchg/life.cpp
@@ -252,6 +302,7 @@ add_dependencies(fnfl-quant fnfl-check-includes)
 # the HC kernels (HC1; HC2's two-card sublayer through fn/xchg/). Math flags are declared: no fast math
 add_library(fnfl-kernels-hc STATIC
     kernels/hc/hc.cu
+    kernels/hc/hc_f16.cu
     kernels/hc/hc.h
     kernels/hc/hc_prompt.cu
     kernels/hc/hc_prompt.h)
@@ -354,6 +405,14 @@ add_library(fnfl-kernels-dense STATIC
     kernels/gdn/gdn_conv.cuh
     kernels/dense/dense.cu
     kernels/dense/dense.h
+    kernels/dense/dense_impl.cuh
+    kernels/dense/dense_joint_u2.cu
+    kernels/dense/dense_joint_u3.cu
+    kernels/dense/dense_joint_u4.cu
+    kernels/dense/dense_joint_u5.cu
+    kernels/dense/dense_joint_u6.cu
+    kernels/dense/dense_joint_u7.cu
+    kernels/dense/dense_joint_u8.cu
     kernels/dense/dense_steps.h
     kernels/dense/dense_dec.cuh
     kernels/dense/dense_prompt.cu
@@ -758,6 +817,8 @@ target_link_libraries(fnfl-vision-cpu PUBLIC fnfl-borrowed)
 add_dependencies(fnfl-vision-cpu fnfl-check-includes)
 
 add_library(fnfl-vision STATIC
+    vision/borrow.cpp
+    vision/borrow.h
     vision/encoder.cpp
     vision/encoder.h
     vision/kernels.cu

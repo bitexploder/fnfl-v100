@@ -257,7 +257,7 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
     if (m.single && (!cuda_ok(cudaSetDevice(m.device[0]), "cudaSetDevice", err) || !fn::hc::pair_prepare())) {
         return err.empty() ? fail(err, "the paired HC launch is not co-resident on this device") : false;
     }
-    if (o_.sample) {
+    if (o_.sample && m.win.head) {
         // SM1: the request's options (refused when FNFL does not honour them) on both cards
         const int32_t cells = this->cells();
         if (!o_.sampling.check(cells, err)) {
@@ -272,6 +272,9 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         }
     }
     sparse_built_ = o.draft.on && o.draft.attention == "sparse"; // SP2
+    if (sparse_built_ && !m.draft_sparse) {
+        return fail(err, "target: sparse draft attention requires draft_sparse reservation (KVM1)");
+    }
     if (m.kv_host) {
         if (!m.single && !m.expert_cache) {
             return fail(err, "two-device host KV needs the expert cache (--cached-tp)");
@@ -420,7 +423,7 @@ bool target::capture_draft_kind(int32_t kind, int32_t max_rows, int32_t v, std::
 }
 
 bool target::set_draft_sparse(bool on, std::string & err) {
-    if (!o_.draft.on || (on && !sparse_built_)) {
+    if (!o_.draft.on || (on && (!sparse_built_ || !m_->draft_sparse))) {
         return fail(err, "set_draft_sparse: no draft, or the sparse form not captured (draft attention sparse, SP2)");
     }
     if (!on && tier_ != nullptr) {
@@ -455,13 +458,20 @@ bool target::ready_regions(int32_t c, std::vector<ready_region> & out, std::stri
         region_kind kind;
     };
     // ME11: the GDN state's parts are each layer's banks and records (region_of below)
+    // KVM1: include standalone "index key rings" (16-cell BF16 raw key rings)
     const want wants[] = {{"GDN state", nullptr, region_kind::gdn_banks},
                           {"convolution histories", nullptr, region_kind::versioned},
+                          {"index key rings", nullptr, region_kind::plain},
                           {"draft round (DR1)", nullptr, region_kind::plain},
                           {"sampler (SM1)", nullptr, region_kind::plain},
                           {"round and pass (TG1)", "logits (B <= 5)", region_kind::plain},
                           {"round and pass (TG1)", "hidden carry (FC-HEAD3, B <= 5)", region_kind::plain}};
     for (const want & w : wants) {
+        if (!m_->win.head &&
+            (std::strcmp(w.cls, "draft round (DR1)") == 0 || std::strcmp(w.cls, "sampler (SM1)") == 0 ||
+             (w.part != nullptr && std::strcmp(w.part, "logits (B <= 5)") == 0))) {
+            continue;
+        }
         const model::reserved_class * rc = m_->state_class(w.cls);
         if (rc == nullptr) {
             return fail(err, std::string(w.cls) + ": not reserved");
@@ -717,11 +727,13 @@ bool target::set_sampling(const fn::samp::options & o, std::string & err) {
     if (captured_ && !stage_front() && var_key_[v] != static_cast<int32_t>(sp_path(o))) {  // ME1: eager: either path
         return fail(err, "set_sampling: this decision path's graphs were not captured (target_options::both_paths)");
     }
-    const fn::samp::params prm = fn::samp::make_params(o, cells);
-    for (int32_t c = 0; c < 2; ++c) {
-        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !fn::samp::write_params(p_[c].samp, prm, o, st_[c])) {
-            return err.empty() ? fail(err, "sampler params") : false;
+    if (!stage_front()) {
+        const fn::samp::params prm = fn::samp::make_params(o, cells);
+        for (int32_t c = 0; c < 2; ++c) {
+            if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
+                !fn::samp::write_params(p_[c].samp, prm, o, st_[c])) {
+                return err.empty() ? fail(err, "sampler params") : false;
+            }
         }
     }
     o_.sampling = o;
@@ -907,7 +919,9 @@ bool target::prompt_head(std::string & err) {
                 return false;
             }
             bool ok = false;
-            if (part < 2 && p.head.q8_down != nullptr) {
+            if (part < 2 && p.head.f16) {
+                ok = model::head_f16_sub(p, head_args(c), 1, part, st_[c]);
+            } else if (part < 2 && p.head.q8_down != nullptr) {
                 // TTTS2: the Q8_0 head HC, both cards' downs (part 0) before their ups (part 1)
                 ok = model::head_q8_sub(p, head_args(c), 1, part, st_[c]);
             } else if (part < 2 && m_->single) {
@@ -981,9 +995,9 @@ bool target::restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gd
 bool target::clear_slot(bool zero_state, std::string & err) {
     const model::slot_scope bind(*m_, o_.slot); // MU1: this slot's classes
     const char * classes[] = {"target KV (K0)",          "target index keys and summaries",
-                              "target index keys (ME6)", "GDN state",
-                              "convolution histories",   "draft KV (F16)",
-                              "draft round (DR1)"};
+                              "index key rings",         "draft index (SP2)",
+                              "GDN state",               "convolution histories",
+                              "draft KV (F16)",          "draft round (DR1)"};
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
             !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "sync", err)) {
@@ -996,8 +1010,9 @@ bool target::clear_slot(bool zero_state, std::string & err) {
                 continue;
             }
             const model::reserved_class * rc = m_->state_class(cls);
-            if (rc == nullptr && std::strcmp(cls, "target index keys (ME6)") == 0) {
-                continue; // ME6: the keys' host class exists with the host-backed tier only
+            if (rc == nullptr && std::strcmp(cls, "draft index (SP2)") == 0 &&
+                (!m_->win.head || !m_->draft_sparse || m_->idx_f16)) {
+                continue;
             }
             if (rc == nullptr && !m_->win.head &&
                 (std::strcmp(cls, "draft KV (F16)") == 0 || std::strcmp(cls, "draft round (DR1)") == 0)) {
@@ -1017,10 +1032,10 @@ bool target::clear_slot(bool zero_state, std::string & err) {
         }
         const model::reserved_class * rc = m_->state_class("round and pass (TG1)");
         const int32_t pw = part_of(rc, "PLE workspace");
-        if (pw < 0 || !model::clear_workspaces(*m_, c, err) ||
-            !cuda_ok(cudaMemset(p_[c].greedy_work, 0, fn::head::greedy_work_bytes()), "greedy work", err) ||
+        if ((m_->win.ple() && pw < 0) || !model::clear_workspaces(*m_, c, err) ||
+            (m_->win.head && !cuda_ok(cudaMemset(p_[c].greedy_work, 0, fn::head::greedy_work_bytes()), "greedy work", err)) ||
             !cuda_ok(cudaMemset(p_[c].c.ex.status, 0, 4), "status", err) ||
-            !(fn::ple::prepare(p_[c].ple_ws) ? true : fail(err, "ple prepare")) ||
+            (m_->win.ple() && !(fn::ple::prepare(p_[c].ple_ws) ? true : fail(err, "ple prepare"))) ||
             !cuda_ok(cudaDeviceSynchronize(), "reset", err)) {
             return err.empty() ? fail(err, "reset") : false;
         }
@@ -1038,8 +1053,8 @@ bool target::clear_slot(bool zero_state, std::string & err) {
     if (!m_->rings->reset_all()) {
         return fail(err, "rings reset");
     }
-    // SM1: the sampler's workspace cleared, no decision record, an empty window
-    for (int32_t c = 0; c < 2; ++c) {
+    // SM1/KVM1: the sampler's workspace cleared, no decision record, an empty window (when win.head)
+    for (int32_t c = 0; c < 2 && m_->win.head; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) || !fn::samp::prepare(p_[c].samp, st_[c]) ||
             !fn::samp::load_window(p_[c].samp, 0, {}, st_[c])) {
             return err.empty() ? fail(err, "sampler reset") : false;
@@ -1356,7 +1371,7 @@ bool target::round_stage(int32_t kind, int32_t rows, bool upload_e, bool timed, 
         // the start condition first: the phased enqueue below runs card by card
         reinterpret_cast<volatile uint64_t *>(flag_)[0] = rd;
     }
-    for (int32_t c = 0; c < 2 && upload_e; ++c) {
+    for (int32_t c = 0; c < 2 && upload_e && m_->win.ple(); ++c) {
         cudaStream_t s = static_cast<cudaStream_t>(st_[c]);
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
             (timed && !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_[c][0]), s), "event", err)) ||
@@ -2085,7 +2100,7 @@ bool target::after_error(round_result & r, std::string & err) {
             }
         }
     }
-    for (int32_t c = 0; c < 2; ++c) {
+    for (int32_t c = 0; c < 2 && m_->win.head; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
             !fn::samp::discard_record(p_[c].samp, st_[c]) ||
             !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "discard", err)) {
@@ -2102,6 +2117,9 @@ bool target::after_error(round_result & r, std::string & err) {
 
 bool target::close_check(bool & checked, std::string & err) {
     checked = false;
+    if (!m_->win.head) {
+        return true;
+    }
     for (int32_t pass = 0; pass < 2; ++pass) {
         for (int32_t c = 0; c < 2; ++c) {
             if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||

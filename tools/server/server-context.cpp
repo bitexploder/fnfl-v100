@@ -39,6 +39,9 @@
 #include <windows.h>
 #endif
 
+// the request cap is the engine's image limit (issue #4: the two drifted apart)
+static_assert(max_request_images == fnfl_image_limits{}.max_images, "server image cap differs from the engine limit");
+
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 enum slot_state {
@@ -113,6 +116,20 @@ struct server_slot {
 
     server_slot_stats stats;
 
+    // Draft telemetry: accepted count at each proposal position for this slot's request
+    std::vector<uint64_t> n_accepted_per_pos;
+
+    // Adaptive depth telemetry for this slot's request (merged into metrics on reset)
+    uint64_t adaptive_d_hist[5] = {0, 0, 0, 0, 0};
+    uint64_t adaptive_changes   = 0;
+    int32_t  adaptive_prev_d    = 0;
+
+    // J14 (cascade chain): this slot's chain census for the request (merged into metrics.fnfl_chain_* on reset)
+    uint64_t chain_steps       = 0;
+    uint64_t chain_len_hist[5] = {0, 0, 0, 0, 0};
+    uint64_t chain_committed   = 0;
+    uint64_t chain_gated       = 0; // J17: chain-eligible steps refused by --fnfl-draft-chain-min-gen
+
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
@@ -140,6 +157,18 @@ struct server_slot {
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
+        n_accepted_per_pos.clear(); // J11-M: flushed with stats by callback_on_reset
+        for (auto & v : adaptive_d_hist) {
+            v = 0; // J12: flushed with stats by callback_on_reset
+        }
+        adaptive_changes = 0;
+        adaptive_prev_d  = 0;
+        chain_steps = 0; // J14: flushed the same way
+        for (auto & v : chain_len_hist) {
+            v = 0;
+        }
+        chain_committed = 0;
+        chain_gated = 0; // J17
 
         n_predict_max = -1;
     }
@@ -551,6 +580,18 @@ private:
         lp.config.ple_table      = params_base.fnfl.ple_table;
         lp.config.ple_warm       = params_base.fnfl.ple_warm;
         lp.config.spec_d         = params_base.fnfl.spec_d;
+        lp.config.cascade_ngram  = params_base.fnfl.cascade_ngram; // J10-T5b
+        lp.config.cascade_cap    = params_base.fnfl.cascade_cap;
+        lp.config.cascade_mode   = params_base.fnfl.cascade_mode;      // J10-C (J14: 3 = chain)
+        lp.config.cascade_chain  = params_base.fnfl.cascade_chain;     // J14 (--fnfl-cascade-chain)
+        lp.config.cascade_chain_min_gen = params_base.fnfl.cascade_chain_min_gen; // J17 (--fnfl-cascade-chain-min-gen)
+        lp.config.cascade_lead   = params_base.fnfl.cascade_lead;
+        lp.config.cascade_min_order = params_base.fnfl.cascade_min_order;
+        lp.config.adaptive_d        = params_base.fnfl.adaptive_d;        // J12 (adaptive depth, s14)
+        lp.config.adaptive_window   = params_base.fnfl.adaptive_window;
+        lp.config.adaptive_cooldown = params_base.fnfl.adaptive_cooldown;
+        lp.config.adaptive_margin   = params_base.fnfl.adaptive_margin;
+        lp.config.cascade_adaptive  = params_base.fnfl.cascade_adaptive;
         lp.config.small_read_rows     = params_base.fnfl.small_read_rows;  // MUP1
         lp.config.draft_attention = params_base.fnfl.draft_attention;
         lp.config.check_state    = params_base.fnfl.check_state;
@@ -568,12 +609,19 @@ private:
         lp.config.settings            = params_base.fnfl.settings; // ME3
         lp.config.expert_reserve_mib  = params_base.fnfl.expert_reserve_mib;
         lp.config.kv_format           = params_base.fnfl.kv_format; // KV8
+        lp.config.draft_kv_format     = params_base.fnfl.draft_kv_format; // KVM1 Stage 2A
+        lp.config.index_format        = params_base.fnfl.index_format;    // KVM1 Stage 2B
         lp.config.split_layer         = params_base.fnfl.split_layer;  // TTTS1
         lp.config.split_addr          = params_base.fnfl.split_addr;
         lp.config.split_port          = params_base.fnfl.split_port;
         lp.config.split_commit        = params_base.fnfl.split_commit;
         lp.config.split_digest        = params_base.fnfl.split_digest;
         lp.config.mmproj              = params_base.mmproj.path;  // VIS1 Stage B
+        lp.config.mmproj_host         = params_base.fnfl.mmproj_host;        // VIS1B (Route B)
+        lp.config.mmproj_host_chunk   = params_base.fnfl.mmproj_host_chunk;  // its encoder chunk lever
+        lp.config.mmproj_host_stream  = params_base.fnfl.mmproj_host_stream;  // its staged borrow
+        lp.config.state_cache         = params_base.fnfl.state_cache;   // F16P3 (s1)
+        lp.config.state_cache_mib     = params_base.cache_ram_mib;      // its ceiling (-1: the host budget alone)
         SRV_INF("FNFL end-of-generation IDs: %s\n", eog_list.c_str());
 
         std::string err;
@@ -1052,9 +1100,9 @@ private:
         if (s.samplers != params_base.sampling.samplers) {
             v.push_back("samplers (a non-default sampler order)");
         }
-        if (s.reasoning_control) {
-            v.push_back("reasoning_control (ending reasoning at runtime)");
-        }
+        // F16P2 (QFFL8): accept and ignore reasoning_control (the bundled web UI sends reasoning_control: true on every
+        // chat request), so the UI works without a custom-parameters override
+        (void) s.reasoning_control;
         if (!s.reasoning_budget_start.empty() || !s.reasoning_budget_end.empty() ||
             !s.reasoning_budget_forced.empty()) {
             v.push_back("reasoning_budget_start_tag / reasoning_budget_end_tags (the engine uses the model's own "
@@ -1177,8 +1225,9 @@ private:
                 return false;
             }
         };
-        std::vector<server_splice_step> steps;
-        const llama_tokens              out = server_splice_answers(held, next, slot.answers, same, steps);
+        std::vector<server_splice_step>  steps;
+        std::vector<server_splice_shift> shifts;
+        const llama_tokens              out = server_splice_answers(held, next, slot.answers, same, steps, &shifts);
         for (const server_splice_step & st : steps) {
             const server_answer & a    = slot.answers[st.index];
             std::string           what = "the prompt's copy differs from it; not spliced";
@@ -1197,8 +1246,31 @@ private:
         SLT_INF(slot, "BG2: %zu of %zu recorded answers reached; the prompt (%zu -> %zu tokens) %s at %zu of %zu\n",
                 steps.size(), slot.answers.size(), next.size(), out.size(),
                 lcp_out >= held.size() ? "extends the slot" : "leaves the slot", lcp_out, held.size());
+        if (!shifts.empty() && !task.images.empty()) {
+            // task.tokens is about to be replaced by `out`, so every cell into the prompt moves with it. Each shift is
+            // stated against the ORIGINAL cell, so compare before adding and sum the deltas.
+            for (auto & im : task.images) {
+                im.first = server_splice_move_cell(shifts, im.first);
+            }
+            SLT_INF(slot, "BG2: %zu splice(s) moved the prompt's %zu image(s); first image now at cell %lld\n",
+                    shifts.size(), task.images.size(),
+                    task.images.empty() ? -1LL : static_cast<long long>(task.images.front().first));
+        }
         if (out != next) {
             task.tokens = server_tokens(out);
+        }
+        // a check, not a skip: a path that renumbers the prompt without reporting it lands in the log here instead of
+        // only at the read's refusal ("holds token N, not the image token")
+        if (!task.images.empty()) {
+            std::vector<int64_t> cells;
+            for (const auto & im : task.images) {
+                cells.push_back(im.first);
+            }
+            const int64_t bad = server_splice_first_stale_image(out, cells, fnfl_image_token());
+            if (bad >= 0) {
+                SLT_ERR(slot, "BG2: after %zu splice(s) image %lld's cell %lld of %zu does not hold the image token\n",
+                        shifts.size(), static_cast<long long>(bad), static_cast<long long>(cells[bad]), out.size());
+            }
         }
     }
 
@@ -1722,6 +1794,32 @@ private:
         return true;
     }
 
+    // F16P3 (s1, --fnfl-state-cache): before the read, the engine adopts the deepest kept state that extends what the
+    // slot holds of the prompt (before its first image, one token at least left to read); the slot then holds that
+    // prefix and no answers to splice
+    void state_cache_adopt(server_slot & slot) {
+        if (!params_base.fnfl.state_cache || !slot.task->params.cache_prompt) {
+            return;
+        }
+        const llama_tokens & all   = slot.task->tokens.get_tokens();
+        int64_t              n_max = int64_t(all.size()) - 1;
+        for (const auto & im : slot.task->images) {
+            n_max = std::min<int64_t>(n_max, im.first);
+        }
+        const int64_t n = n_max < 1 ? 0 : fnfl_state_cache_adopt(engine, slot.id, all.data(), n_max);
+        if (n > 0) {
+            slot.prompt.tokens = server_tokens(llama_tokens(all.begin(), all.begin() + n));
+            slot.answers.clear();
+            slot.tu_prefix = int32_t(n);
+            SLT_INF(slot, "state cache: the slot resumes from %lld of the prompt's %zu tokens\n", (long long) n,
+                    all.size());
+        } else if (n < 0) {
+            slot.prompt.clear();
+            slot.answers.clear();
+            slot.tu_prefix = 0;
+        }
+    }
+
     // the engine and the slot forget the slot's tokens
     void prompt_clear(server_slot & slot) {
         SLT_TRC(slot, "clearing prompt with %zu tokens\n", slot.prompt.tokens.size());
@@ -1805,6 +1903,8 @@ private:
                 return;
             }
         }
+
+        state_cache_adopt(slot);  // F16P3 (s1)
 
         // reuse the tokens the slot already holds that are common with the new prompt
         int32_t n_past = slot.task->params.cache_prompt ? (int32_t) slot.prompt.tokens.get_common_prefix(input_tokens) : 0;
@@ -1922,6 +2022,47 @@ private:
         if (r.n_tokens < 1) {
             engine_failed(slot, FNFL_ERROR);
             return;
+        }
+
+        // J11-M (draft telemetry): the engine's draft record for this step (d 0: a one-token step, or the split's
+        // pipe whose wire record carries none yet). n_draft_verif_steps: draft tokens the target actually ran rows
+        // over - the accepted ones plus the first rejected (mainline llama.cpp semantics). per position: accepted
+        // count at each proposal index, mainline n_accepted_per_pos semantics
+        if (r.d > 0) {
+            slot.stats.n_draft_tokens      += (uint64_t) r.d;
+            slot.stats.n_draft_accepted    += (uint64_t) r.a;
+            slot.stats.n_draft_verif_steps += (uint64_t) (r.a < r.d ? r.a + 1 : r.d);
+            if (slot.n_accepted_per_pos.size() < (size_t) r.d) {
+                slot.n_accepted_per_pos.resize((size_t) r.d, 0);
+            }
+            for (int32_t j = 0; j < r.d; ++j) {
+                slot.n_accepted_per_pos[j] += r.a > j ? 1 : 0;
+            }
+            // J12: the adaptive controller's telemetry, filled only while it is armed (off: these counters
+            // stay zero and the fnfl_adaptive_* /metrics lines never appear). Used depth per speculative
+            // step + spec_d transitions in the step ledger (the policy changes, host-side observable)
+            if (params_base.fnfl.adaptive_d) {
+                slot.adaptive_d_hist[(size_t) r.d]++;
+                if (slot.adaptive_prev_d != 0 && r.d != slot.adaptive_prev_d) {
+                    slot.adaptive_changes++;
+                }
+                slot.adaptive_prev_d = r.d;
+            }
+            // J14: the chain mode's census, filled only while it is armed (cascade on AND mode chain; the engine
+            // carries r.chain 0 otherwise, so the fnfl_chain_* /metrics lines never appear off or in modes
+            // append/substitute - the zero-histogram guard for a chain window).
+            // J17: the gate's census rides the same armed guard: r.chain_gated is 1 on a chain-eligible step the
+            // min-gen gate refused (0 with min_gen 0 - the gate never fires - and 0 off or in modes append/substitute)
+            if (params_base.fnfl.cascade_ngram > 0 && params_base.fnfl.cascade_mode == 3) {
+                if (r.chain > 0) {
+                    ++slot.chain_steps;
+                    slot.chain_len_hist[(size_t) r.chain]++;
+                    slot.chain_committed += (uint64_t) r.chain_committed;
+                }
+                if (r.chain_gated > 0) {
+                    ++slot.chain_gated;
+                }
+            }
         }
 
         // the engine state now holds every token but the last of this step, which the next step feeds
@@ -2156,6 +2297,7 @@ private:
                 return false;
             }
         }
+        state_cache_adopt(slot);  // F16P3 (s1)
         // MU1: the engine may hold fewer tokens than the slot's record (its pages were reclaimed while it was idle)
         const int32_t held = fnfl_slot_held(engine, slot.id);
         if (held < (int32_t) slot.prompt.tokens.size()) {
@@ -2230,12 +2372,12 @@ private:
         // TTTS1: the split's two pipelined groups, one turn a call (each idle group begins, the older one ends); a
         // slot whose group stays in flight has no result this iteration
         if (fnfl_is_split(engine) && !gen.empty()) {
-            int32_t          ids[8] = {};
-            fnfl_step_result res[8];
-            fnfl_status      st[8] = {};
-            std::string      why[8];
-            bool             done[8] = {};
-            const int32_t    ng      = int32_t(std::min<size_t>(gen.size(), 8));
+            int32_t          ids[16] = {};
+            fnfl_step_result res[16];
+            fnfl_status      st[16] = {};
+            std::string      why[16];
+            bool             done[16] = {};
+            const int32_t    ng       = int32_t(std::min<size_t>(gen.size(), 16));
             for (int32_t k = 0; k < ng; ++k) {
                 ids[k] = gen[k]->id;
             }
@@ -2262,11 +2404,11 @@ private:
             }
             gen.clear();
         }
-        if (gen.size() >= 2 && gen.size() <= 4) {
-            int32_t ids[4] = {};
-            fnfl_step_result res[4];
-            fnfl_status st[4] = {};
-            std::string why[4];
+        if (gen.size() >= 2 && gen.size() <= 8) {  // F16P2: up to eight lanes a joint round
+            int32_t ids[8] = {};
+            fnfl_step_result res[8];
+            fnfl_status st[8] = {};
+            std::string why[8];
             for (size_t k = 0; k < gen.size(); ++k) {
                 ids[k] = gen[k]->id;
                 metrics_on_step();
@@ -2873,6 +3015,30 @@ private:
         metrics.n_draft_tokens      += slot.stats.n_draft_tokens;
         metrics.n_draft_accepted    += slot.stats.n_draft_accepted;
         metrics.n_draft_verif_steps += slot.stats.n_draft_verif_steps;
+        // J11-M: the per-position acceptance histogram (already shaped for the /metrics draft_n_accepted_per_pos lines)
+        if (!slot.n_accepted_per_pos.empty()) {
+            if (metrics.n_accepted_per_pos.size() < slot.n_accepted_per_pos.size()) {
+                metrics.n_accepted_per_pos.resize(slot.n_accepted_per_pos.size(), 0);
+            }
+            for (size_t i = 0; i < slot.n_accepted_per_pos.size(); ++i) {
+                metrics.n_accepted_per_pos[i] += slot.n_accepted_per_pos[i];
+            }
+        }
+        // J12: the adaptive depth histogram + policy changes of the finished request (host-side only)
+        for (int i = 1; i <= 4; ++i) {
+            metrics.fnfl_adaptive_d_hist[i] += slot.adaptive_d_hist[i];
+        }
+        metrics.fnfl_adaptive_changes += slot.adaptive_changes;
+        // J14: the chain census of the finished request (host-side only)
+        metrics.fnfl_chain_steps += slot.chain_steps;
+        for (int i = 1; i <= 4; ++i) {
+            metrics.fnfl_chain_len_hist[i] += slot.chain_len_hist[i];
+        }
+        metrics.fnfl_chain_hits += slot.chain_committed;
+        metrics.fnfl_chain_gated += slot.chain_gated; // J17 (band gate census)
+        // J17: the gate value the window ran with (a gauge: the configured knob, host-side only)
+        metrics.fnfl_chain_gate_min_gen =
+            (uint64_t) std::max(0, params_base.fnfl.cascade_chain_min_gen);
     }
 };
 

@@ -1,6 +1,7 @@
 #include "fn/runtime/prefill.h"
 
 #include "fn/kernels/ple/ple.h"
+#include "fn/kernels/qsa/qsa.h"
 #include "fn/model/pass.h"
 #include "fn/model/state.h"
 #include "fn/xchg/slow.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,8 @@ constexpr int64_t rec_step_bytes = model::gdn_record_step_bytes;
 constexpr int64_t conv_bytes = int64_t(model::gdn_conv_channels_card) * model::gdn_conv_history * 4;
 constexpr int64_t ple_hist_bytes = fn::ple::hist_version_floats * 4;
 constexpr int64_t carry_bytes = int64_t(4) * 1280 * 4;
+constexpr int64_t key_cell_bytes = int64_t(fn::qsa::head_dim) * 2;
+constexpr int64_t key_tail_max_bytes = int64_t(fn::qsa::n_tail) * key_cell_bytes;
 static_assert(pf_chunk_rows == model::prefill_stage_rows, "a staging slot holds one chunk");
 static_assert(pf_chunk_rows == 2 * pf_half_rows && pf_chunk_rows <= pf_span, "FC-PF3's chunk and halves");
 static_assert(pf_split_rows <= pf_half_rows && pf_cached_split_rows <= pf_half_rows && pf_half_rows % 64 == 0,
@@ -222,41 +226,63 @@ prefiller::~prefiller() {
         cudaFreeHost(lane_host_);
         lane_host_ = nullptr;
     }
+    for (uint8_t *& q : ck_stage_) {
+        if (q != nullptr) {
+            cudaFreeHost(q);
+            q = nullptr;
+        }
+    }
 }
 
 bool prefiller::init(target & t, model::model & m, std::string & err) {
     m_ = &m;
-    const model::reserved_class * ck = m.state_class("prefill checkpoints (PF1)");
     const model::reserved_class * st = m.state_class("prefill staging (PF1)");
     // BG3: the checkpoint class holds each slot's book (model::prefill_checkpoints_per_slot entries a slot)
     const int32_t per_slot = model::prefill_checkpoints_per_slot(m.n_cells);
     const int32_t n_owner = std::max(m.n_slots, 1);
-    if (ck == nullptr || st == nullptr || (int64_t)ck->plan.parts.size() != int64_t(n_owner) * per_slot ||
-        st->plan.parts.size() != 2) {
-        return fail(err, "prefill: the checkpoint and staging classes (PF1) are not reserved (" +
-                             std::to_string(n_owner) + " slots x " + std::to_string(per_slot) + " checkpoints)");
+    if (m.win.ple() && (st == nullptr || st->plan.parts.size() != 2)) {
+        return fail(err, "prefill: the staging class (PF1) is not reserved");
     }
     book_ = checkpoint_book(n_owner, per_slot);
-    ck_.assign(size_t(n_owner) * size_t(per_slot), std::array<uint8_t *, 2>{nullptr, nullptr});
-    ck_gdn_steps_.assign(ck_.size(), 0);
+    pool_.resize(n_owner * per_slot);
     model::state_params sp;
     sp.ple_conv_kernel = m.ple_conv_kernel;
-    sp.ple_ngram = m.ple_ngram;
-    sp.win    = m.win;  // TTTS1: the box's GDN layers, its PLE history (layer 1) and the draft's carry (the head)
-    ck_bytes_ = model::checkpoint_bytes(sp);
+    sp.ple_ngram       = m.ple_ngram;
+    sp.draft_sparse    = m.draft_sparse;
+    sp.win             = m.win;  // TTTS1: the box's GDN layers, its PLE history (layer 1) and the draft's carry
+    ck_bytes_          = model::checkpoint_bytes(sp);
+    const int32_t max_owned = std::max(model::window_index_owned(m.win, 0), model::window_index_owned(m.win, 1));
+    const int64_t idx_tail =
+        int64_t(max_owned + (m.win.head && m.draft_sparse ? 1 : 0)) * key_tail_max_bytes;
     if (ck_bytes_ != m.win.gdn_layers() * (gdn_bytes + rec_set_bytes + conv_bytes) +
-                         (m.win.ple() ? ple_hist_bytes : 0) + (m.win.head ? carry_bytes : 0)) {
+                         (m.win.ple() ? ple_hist_bytes : 0) + (m.win.head ? carry_bytes : 0) + idx_tail) {
         return fail(err, "prefill: a checkpoint's size is not the PLE history's and the GDN states' (FC-ST1)");
     }
-    for (int32_t c = 0; c < 2; ++c) {
-        for (int32_t i = 0; i < int32_t(ck_.size()); ++i) {
-            ck_[size_t(i)][size_t(c)] = ck->part_ptr(i, c);
-            if (ck_[size_t(i)][size_t(c)] == nullptr || ck->plan.parts[size_t(i)].bytes[c] != ck_bytes_) {
-                return fail(err, "prefill: checkpoint " + std::to_string(i) + " is not reserved on card " +
-                                     std::to_string(c));
-            }
+    // F16P2b: the window's signature (its layers, PLE history, head and sparse draft), pool budget and pinned staging
+    win_sig_ = uint64_t(m.win.lo) | uint64_t(m.win.hi) << 16 | uint64_t(m.win.ple() ? 1 : 0) << 32 |
+               uint64_t(m.win.head ? 1 : 0) << 33 | uint64_t(m.draft_sparse ? 1 : 0) << 34;
+    const int64_t avail = host_mem_available();
+    pool_.set_budget(host_budget(avail, m.ple_bytes));
+    for (uint8_t *& q : ck_stage_) {
+        void * h = nullptr;
+        if (!cuda_ok(cudaHostAlloc(&h, size_t(ck_bytes_), cudaHostAllocPortable), "checkpoint staging (PF1)", err)) {
+            return false;
         }
+        q = static_cast<uint8_t *>(h);
+    }
+    std::fprintf(stderr,
+                 "FNFL: checkpoint staging (PF1): pinned %.1f MiB a card (%.1f MiB); checkpoints in pageable host "
+                 "memory, %d slots x %d entries, deduplicated; pool budget %.3f GiB (MemAvailable %.3f GiB - PLE "
+                 "%.3f GiB - 2 GiB)\n",
+                 double(ck_bytes_) / 1048576.0, 2.0 * double(ck_bytes_) / 1048576.0, n_owner, per_slot,
+                 double(pool_.budget()) / 1073741824.0, double(avail) / 1073741824.0,
+                 double(m.ple_bytes) / 1073741824.0);
+    for (int32_t c = 0; c < 2; ++c) {
         for (int32_t s = 0; s < 2; ++s) {
+            if (!m.win.ple()) {
+                dev_[s][c] = nullptr;
+                continue;
+            }
             if (m.single && c == 1) {
                 dev_[s][1] = dev_[s][0];
                 continue;
@@ -293,12 +319,15 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
             e = ev;
         }
     }
-    for (float *& h : host_) {
-        void * p = nullptr;
-        if (!cuda_ok(cudaHostAlloc(&p, size_t(pf_chunk_rows) * E * 4, cudaHostAllocPortable), "pinned staging", err)) {
-            return false;
+    if (m.win.ple()) {
+        for (float *& h : host_) {
+            void * p = nullptr;
+            if (!cuda_ok(cudaHostAlloc(&p, size_t(pf_chunk_rows) * E * 4, cudaHostAllocPortable), "pinned staging",
+                         err)) {
+                return false;
+            }
+            h = static_cast<float *>(p);
         }
-        h = static_cast<float *>(p);
     }
     // PB1: the bulk path (its arena, the replicas filled card to card, its copy streams and events)
     pp_                       = std::make_unique<model::prompt_path>();
@@ -380,11 +409,12 @@ bool prefiller::run_short(target & t, pf_run_stats & s, std::string & err) {
         const int64_t pos = t.slot().n;
         if (checkpoint_due(pos, to) && !t.images().cuts(pos)) {  // VIS1: none inside an image
             const int32_t slot = book_.slot_for(pos, t.slot_index());
-            if (!save(t, slot, err)) {
+            const uint64_t key = t.prompt_key(tok_.data(), pos);
+            if (!save(t, slot, pos, key, err)) {
                 book_.drop(slot);
                 return false;
             }
-            book_.record(slot, pos, t.prompt_key(tok_.data(), pos), t.slot_index());
+            record_saved(slot, pos, key, t.slot_index());
             ++s.checkpoints;
         }
     }
@@ -488,20 +518,128 @@ bool prefiller::upload(int32_t s, int32_t rows, std::string & err) {
     return true;
 }
 
-bool prefiller::save(target & t, int32_t slot, std::string & err) {
-    if (slot < 0 || size_t(slot) >= ck_.size()) {
-        return fail(err, "prefill: checkpoint entry " + std::to_string(slot) + " (the slot's book)");
+void prefiller::sync_pool() {
+    for (int32_t i = 0; i < pool_.entries(); ++i) {
+        if (book_.at(i).pos < 0) {
+            pool_.drop(i);
+        }
     }
+}
+
+void prefiller::record_saved(int32_t slot, int64_t pos, uint64_t key, int32_t owner) {
+    if (pool_.at(slot) != nullptr) {
+        book_.record(slot, pos, key, owner);
+    } else {
+        book_.drop(slot);
+    }
+}
+
+// F16P2b/KVM1: a checkpoint's bytes on a card, packed (checkpoint_blob): the GDN layers' states, their live records
+// (steps of them) and histories, the PLE history, the draft's carry, and the 0..3 trailing BF16 index key ring cells
+// of each owned target QSA layer and (if sparse) L48. pack_copy moves between staging (ck_bytes_) and blob.
+namespace {
+
+int64_t packed_bytes(int32_t gdn_layers,
+                     int32_t steps,
+                     bool    ple,
+                     bool    carry,
+                     int32_t n_owned_target,
+                     int32_t target_tail_n,
+                     int32_t draft_tail_n) {
+    return int64_t(gdn_layers) * (gdn_bytes + int64_t(steps) * rec_step_bytes + conv_bytes) +
+           (ple ? ple_hist_bytes : 0) + (carry ? carry_bytes : 0) +
+           int64_t(n_owned_target) * int64_t(target_tail_n) * key_cell_bytes +
+           int64_t(draft_tail_n) * key_cell_bytes;
+}
+
+void pack_copy(uint8_t * blob,
+               uint8_t * full,
+               int32_t   gdn_layers,
+               int32_t   steps,
+               bool      ple,
+               bool      carry,
+               int32_t   n_owned_target,
+               int32_t   target_tail_n,
+               bool      draft_ring,
+               int32_t   draft_tail_n,
+               bool      to_blob) {
+    int64_t    f = 0, b = 0;
+    const auto seg = [&](int64_t n, int64_t full_n) {
+        if (n > 0) {
+            std::memcpy(to_blob ? blob + b : full + f, to_blob ? full + f : blob + b, size_t(n));
+        }
+        f += full_n;
+        b += n;
+    };
+    for (int32_t l = 0; l < gdn_layers; ++l) {
+        seg(gdn_bytes, gdn_bytes);
+        seg(int64_t(steps) * rec_step_bytes, rec_set_bytes);
+        seg(conv_bytes, conv_bytes);
+    }
+    seg(ple ? ple_hist_bytes : 0, ple ? ple_hist_bytes : 0);
+    seg(carry ? carry_bytes : 0, carry ? carry_bytes : 0);
+    for (int32_t i = 0; i < n_owned_target; ++i) {
+        seg(int64_t(target_tail_n) * key_cell_bytes, key_tail_max_bytes);
+    }
+    if (draft_ring) {
+        seg(int64_t(draft_tail_n) * key_cell_bytes, key_tail_max_bytes);
+    }
+}
+
+} // namespace
+
+bool prefiller::make_room(int64_t need, int32_t keep) {
+    // F16P3: the RAM state cache is the first host memory to go (least recently used first), so the checkpoints and
+    // the PLE table keep theirs
+    if (shed_) {
+        const int64_t room = host_budget(host_mem_available(), m_->ple_bytes);
+        if (room < need) {
+            shed_(need - room);
+        }
+    }
+    // F16P2b: the budget: the oldest intermediate checkpoints (multiples of 8,192) evicted first, the prompt ends kept
+    while (pool_.held_bytes() + need > pool_.budget()) {
+        int32_t  victim = -1;
+        uint64_t oldest = UINT64_MAX;
+        for (int32_t i = 0; i < pool_.entries(); ++i) {
+            const pf_checkpoint & e = book_.at(i);
+            if (i != keep && pool_.at(i) != nullptr && e.pos > 0 && e.pos % pf_span == 0 && e.age < oldest) {
+                victim = i;
+                oldest = e.age;
+            }
+        }
+        if (victim < 0) {
+            return false;
+        }
+        book_.drop(victim);
+        pool_.drop(victim);
+    }
+    return true;
+}
+
+bool prefiller::capture(target & t, checkpoint_blob & b, std::string & err) {
     const uint32_t cur = t.slot().cur; // version 0 is slot cur (SR1)
     // ME11: the committed GDN matrix is the selector's bank with its k live records; both are copied with k
-    const uint32_t gsel = t.slot().gdn;
-    const int64_t bank = fn::round::gdn_bank(gsel), set = fn::round::gdn_set(gsel);
-    const int32_t steps = fn::round::gdn_steps(gsel);
-    ck_gdn_steps_[size_t(slot)] = steps;
+    const uint32_t gsel  = t.slot().gdn;
+    const int64_t  bank = fn::round::gdn_bank(gsel), set = fn::round::gdn_set(gsel);
+    const int32_t  steps = fn::round::gdn_steps(gsel);
+    const bool     draft_ring = t.draft_on() && m_->draft_sparse && t.draft(0).idx_keys != nullptr;
+    b.gdn_steps               = steps;
+    b.target_pos              = t.slot().n;
+    b.draft_pos               = draft_ring ? t.index_n() : 0;
+    const int32_t t_tail_n    = static_cast<int32_t>(b.target_pos % fn::qsa::ratio);
+    const int32_t t_ring_base = static_cast<int32_t>((4 * (b.target_pos / fn::qsa::ratio)) & fn::qsa::key_ring_mask);
+    const int32_t d_tail_n    = draft_ring ? static_cast<int32_t>(b.draft_pos % fn::qsa::ratio) : 0;
+    const int32_t d_ring_base = static_cast<int32_t>((4 * (b.draft_pos / fn::qsa::ratio)) & fn::qsa::key_ring_mask);
+    bool          ple[2] = {}, carry[2] = {};
+    for (int32_t c = 0; c < 2; ++c) {
+        ple[c]   = t.card(c).ple_hist != nullptr;
+        carry[c] = t.draft_on();
+    }
     for (int32_t c = 0; c < 2; ++c) {
         model::pass_card & p = t.card(c);
         cudaStream_t s = static_cast<cudaStream_t>(t.stream(c));
-        uint8_t * q = ck_[size_t(slot)][size_t(c)];
+        uint8_t * q = ck_stage_[c];
         int64_t off = 0;
         int32_t gdn = 0;
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err)) {
@@ -541,25 +679,107 @@ bool prefiller::save(target & t, int32_t slot, std::string & err) {
                      "checkpoint retained carry", err)) {
             return false;
         }
+        off += carry[c] ? carry_bytes : 0;
+        // KVM1: 0..3 trailing BF16 key ring cells per owned target QSA layer, then L48 when sparse
+        int32_t owned = 0;
+        for (const model::layer_state & st : p.s) {
+            if (st.idx_keys == nullptr) {
+                continue;
+            }
+            ++owned;
+            if (t_tail_n > 0 &&
+                !cuda_ok(cudaMemcpyAsync(q + off, st.idx_keys + int64_t(t_ring_base) * fn::qsa::head_dim,
+                                         size_t(t_tail_n * key_cell_bytes), cudaMemcpyDefault, s),
+                         "checkpoint index key tail", err)) {
+                return false;
+            }
+            off += key_tail_max_bytes;
+        }
+        if (draft_ring) {
+            if (d_tail_n > 0 &&
+                !cuda_ok(cudaMemcpyAsync(q + off, t.draft(c).idx_keys + int64_t(d_ring_base) * fn::qsa::head_dim,
+                                         size_t(d_tail_n * key_cell_bytes), cudaMemcpyDefault, s),
+                         "checkpoint draft key tail", err)) {
+                return false;
+            }
+            off += key_tail_max_bytes;
+        }
+        if (!cuda_ok(cudaStreamSynchronize(s), "checkpoint staging", err)) {
+            return false;
+        }
+        b.card[c].resize(size_t(packed_bytes(gdn, steps, ple[c], carry[c], owned, t_tail_n, d_tail_n)));
+        pack_copy(b.card[c].data(), q, gdn, steps, ple[c], carry[c], owned, t_tail_n, draft_ring, d_tail_n, true);
     }
     return true;
 }
 
-bool prefiller::load(target & t, int32_t slot, std::string & err) {
-    if (slot < 0 || size_t(slot) >= ck_.size()) {
+bool prefiller::save(target & t, int32_t slot, int64_t pos, uint64_t key, std::string & err) {
+    if (slot < 0 || slot >= pool_.entries()) {
         return fail(err, "prefill: checkpoint entry " + std::to_string(slot) + " (the slot's book)");
     }
-    const uint32_t cur = t.slot().cur; // 0 after rewind
-    const int32_t steps =
-        ck_gdn_steps_[size_t(slot)]; // ME11: into bank 0 and set 0 (target::restored sets the selector)
+    sync_pool();
+    pool_.drop(slot);  // the entry is rewritten
+    const bool    draft_ring = t.draft_on() && m_->draft_sparse && t.draft(0).idx_keys != nullptr;
+    const int64_t draft_pos  = draft_ring ? t.index_n() : 0;
+    // F16P2b: another entry's checkpoint at the same prefix, window and tail positions is this one's (dedup)
+    if (std::shared_ptr<const checkpoint_blob> same = pool_.find(pos, key, win_sig_)) {
+        if (same->target_pos == t.slot().n && same->draft_pos == draft_pos) {
+            pool_.put(slot, std::move(same));
+            return true;
+        }
+    }
+    const int32_t steps    = fn::round::gdn_steps(t.slot().gdn);
+    const int32_t t_tail_n = static_cast<int32_t>(t.slot().n % fn::qsa::ratio);
+    const int32_t d_tail_n = draft_ring ? static_cast<int32_t>(draft_pos % fn::qsa::ratio) : 0;
+    int64_t       need     = 0;
+    for (int32_t c = 0; c < 2; ++c) {
+        need += packed_bytes(m_->win.gdn_layers(), steps, t.card(c).ple_hist != nullptr, t.draft_on(),
+                             model::window_index_owned(m_->win, c), t_tail_n, d_tail_n);
+    }
+    // refused (the entry stays empty, record_saved drops it) when nothing more can go
+    if (!make_room(need, slot)) {
+        ++ck_skipped_;
+        return true;
+    }
+    auto blob     = std::make_shared<checkpoint_blob>();
+    blob->pos     = pos;
+    blob->key     = key;
+    blob->win_sig = win_sig_;
+    if (!capture(t, *blob, err)) {
+        return false;
+    }
+    pool_.put(slot, std::move(blob));
+    return true;
+}
+
+bool prefiller::load(target & t, int32_t slot, std::string & err) {
+    const checkpoint_blob * b = pool_.at(slot);
+    if (b == nullptr) {
+        return fail(err, "prefill: checkpoint entry " + std::to_string(slot) + " holds nothing");
+    }
+    const uint32_t cur        = t.slot().cur;  // 0 after rewind
+    const int32_t  steps      = b->gdn_steps;  // ME11: into bank 0 and set 0 (target::restored sets the selector)
+    const bool     draft_ring = t.draft_on() && m_->draft_sparse && t.draft(0).idx_keys != nullptr;
+    const int32_t  t_tail_n   = static_cast<int32_t>(b->target_pos % fn::qsa::ratio);
+    const int32_t  t_ring_base = static_cast<int32_t>((4 * (b->target_pos / fn::qsa::ratio)) & fn::qsa::key_ring_mask);
+    const int32_t  d_tail_n    = draft_ring ? static_cast<int32_t>(b->draft_pos % fn::qsa::ratio) : 0;
+    const int32_t  d_ring_base = static_cast<int32_t>((4 * (b->draft_pos / fn::qsa::ratio)) & fn::qsa::key_ring_mask);
     for (int32_t c = 0; c < 2; ++c) {
         model::pass_card & p = t.card(c);
         cudaStream_t s = static_cast<cudaStream_t>(t.stream(c));
-        const uint8_t * q = ck_[size_t(slot)][size_t(c)];
+        uint8_t * q = ck_stage_[c];
         int64_t off = 0;
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err)) {
             return false;
         }
+        const bool    ple   = p.ple_hist != nullptr, carry = t.draft_on();
+        const int32_t owned = model::window_index_owned(m_->win, c);
+        if (int64_t(b->card[c].size()) !=
+            packed_bytes(m_->win.gdn_layers(), steps, ple, carry, owned, t_tail_n, d_tail_n)) {
+            return fail(err, "prefill: checkpoint entry " + std::to_string(slot) + " is not this window's");
+        }
+        pack_copy(const_cast<uint8_t *>(b->card[c].data()), q, m_->win.gdn_layers(), steps, ple, carry, owned, t_tail_n,
+                  draft_ring, d_tail_n, false);
         for (const model::layer_state & st : p.s) {
             if (st.gdn == nullptr) {
                 continue;
@@ -576,17 +796,41 @@ bool prefiller::load(target & t, int32_t slot, std::string & err) {
             }
             off += gdn_bytes + rec_set_bytes + conv_bytes;
         }
-        if (p.ple_hist != nullptr &&
-            !cuda_ok(cudaMemcpyAsync(reinterpret_cast<uint8_t *>(p.ple_hist) + cur * ple_hist_bytes, q + off,
-                                     size_t(ple_hist_bytes), cudaMemcpyDefault, s),
-                     "restore PLE history", err)) {
+        if (ple && !cuda_ok(cudaMemcpyAsync(reinterpret_cast<uint8_t *>(p.ple_hist) + cur * ple_hist_bytes, q + off,
+                                            size_t(ple_hist_bytes), cudaMemcpyDefault, s),
+                            "restore PLE history", err)) {
             return false;
         }
-        off += p.ple_hist != nullptr ? ple_hist_bytes : 0;
-        if ((t.draft_on() &&
-             !cuda_ok(cudaMemcpyAsync(t.draft(c).carry_prev, q + off, size_t(carry_bytes), cudaMemcpyDefault, s),
-                      "restore retained carry", err)) ||
-            !cuda_ok(cudaStreamSynchronize(s), "restore", err)) {
+        off += ple ? ple_hist_bytes : 0;
+        if (carry &&
+            !cuda_ok(cudaMemcpyAsync(t.draft(c).carry_prev, q + off, size_t(carry_bytes), cudaMemcpyDefault, s),
+                     "restore retained carry", err)) {
+            return false;
+        }
+        off += carry ? carry_bytes : 0;
+        // KVM1: restore exact 16-cell key ring tail slots
+        for (const model::layer_state & st : p.s) {
+            if (st.idx_keys == nullptr) {
+                continue;
+            }
+            if (t_tail_n > 0 &&
+                !cuda_ok(cudaMemcpyAsync(st.idx_keys + int64_t(t_ring_base) * fn::qsa::head_dim, q + off,
+                                         size_t(t_tail_n * key_cell_bytes), cudaMemcpyDefault, s),
+                         "restore index key tail", err)) {
+                return false;
+            }
+            off += key_tail_max_bytes;
+        }
+        if (draft_ring) {
+            if (d_tail_n > 0 &&
+                !cuda_ok(cudaMemcpyAsync(t.draft(c).idx_keys + int64_t(d_ring_base) * fn::qsa::head_dim, q + off,
+                                         size_t(d_tail_n * key_cell_bytes), cudaMemcpyDefault, s),
+                         "restore draft key tail", err)) {
+                return false;
+            }
+            off += key_tail_max_bytes;
+        }
+        if (!cuda_ok(cudaStreamSynchronize(s), "restore", err)) {
             return false;
         }
     }
@@ -598,8 +842,9 @@ bool prefiller::checkpoint_now(target & t, std::string & err) {
     if (l.n < 1) {
         return fail(err, "checkpoint_now: nothing processed");
     }
-    const int32_t slot = book_.slot_for(l.n, t.slot_index());
-    if (!save(t, slot, err)) {
+    const int32_t  slot = book_.slot_for(l.n, t.slot_index());
+    const uint64_t key  = t.prompt_key(l.tok.data(), l.n);
+    if (!save(t, slot, l.n, key, err)) {
         return false;
     }
     for (int32_t c = 0; c < 2; ++c) {
@@ -608,7 +853,249 @@ bool prefiller::checkpoint_now(target & t, std::string & err) {
             return false;
         }
     }
-    book_.record(slot, l.n, t.prompt_key(l.tok.data(), l.n), t.slot_index());
+    record_saved(slot, l.n, key, t.slot_index());
+    return true;
+}
+
+bool prefiller::state_plan_of(target &              t,
+                              const state_blob_head & head,
+                              state_plan_in &         in,
+                              std::string &           err) {
+    in = state_plan_in();
+    if (m_->single || m_->kv_host || m_->state_class("KV tier (ME1)") != nullptr) {
+        return fail(err, "state blob: resident TP on two cards only (no host-backed KV, one device or expert cache)");
+    }
+    const model::slot_scope bind(*m_, t.slot_index());  // MU1: this slot's classes (its pooled views)
+    in.cells    = m_->n_cells;
+    in.n        = head.n;
+    in.n_points = head.n_points;
+    for (const char * name : state_class_names()) {
+        const model::reserved_class * rc = m_->state_class(name);
+        in.classes.push_back(rc == nullptr ? nullptr : &rc->plan);
+        in.live.emplace_back();
+        if (rc == nullptr) {
+            continue;
+        }
+        if (rc->buf[0].host() || rc->buf[1].host()) {
+            return fail(err, std::string("state blob: ") + name + " is in host memory");
+        }
+        for (int32_t p = 0; p < int32_t(rc->plan.parts.size()); ++p) {
+            in.live.back().push_back({ rc->live_bytes(p, 0), rc->live_bytes(p, 1) });
+        }
+    }
+    const bool draft_ring = t.draft_on() && m_->draft_sparse && t.draft(0).idx_keys != nullptr;
+    for (int32_t k = 0; k < head.n_points && k < state_max_points; ++k) {
+        const int32_t steps = head.point[k].gdn_steps;
+        if (steps < 0 || steps > fn::round::gdn_max_steps) {
+            return fail(err, "state blob: GDN steps " + std::to_string(steps) + " outside 0 .. " +
+                                 std::to_string(fn::round::gdn_max_steps));
+        }
+        const int32_t t_tail_n = static_cast<int32_t>(head.point[k].pos % fn::qsa::ratio);
+        const int32_t d_tail_n = draft_ring ? static_cast<int32_t>(head.point[k].index_n % fn::qsa::ratio) : 0;
+        for (int32_t c = 0; c < 2; ++c) {
+            in.ck_bytes[size_t(k)][size_t(c)] =
+                packed_bytes(m_->win.gdn_layers(), steps, t.card(c).ple_hist != nullptr, t.draft_on(),
+                             model::window_index_owned(m_->win, c), t_tail_n, d_tail_n);
+        }
+    }
+    return true;
+}
+
+const checkpoint_blob * prefiller::state_points(target & t, state_blob_head & head, std::string & err) {
+    err.clear();
+    const ledger & l = t.slot();
+    head             = state_blob_head();
+    if (!t.images().empty()) {
+        fail(err, "state blob: a slot holding images does not travel");
+        return nullptr;
+    }
+    if (l.n < 1 || l.n > m_->n_cells || int64_t(l.tok.size()) < l.n) {
+        fail(err, "state blob: " + std::to_string(l.n) + " processed rows");
+        return nullptr;
+    }
+    head.fmt          = int32_t(m_->kv_q8 ? state_kv_fmt::q8 : state_kv_fmt::bf16);
+    head.draft_kv_fmt = int32_t(m_->draft_kv_q8 ? state_draft_kv_fmt::q8 : state_draft_kv_fmt::f16);
+    head.idx_fmt      = int32_t(m_->idx_f16 ? state_idx_fmt::f16 : state_idx_fmt::f32);
+    head.cells        = m_->n_cells;
+    head.n            = l.n;
+    head.n_points     = 1;
+    head.point[0]     = { l.n, token_key(l.tok.data(), l.n), t.index_n(), fn::round::gdn_steps(l.gdn), 0 };
+    // the slot's newest checkpoint below n, when the pool holds it and it is this ledger's (its prompt's end, as a rule)
+    sync_pool();
+    const int32_t e = book_.latest(l.n - 1, t.slot_index());
+    if (e < 0) {
+        return nullptr;
+    }
+    const pf_checkpoint &   cp = book_.at(e);
+    const checkpoint_blob * b  = pool_.at(e);
+    if (b == nullptr || cp.pos < 1 || b->win_sig != win_sig_ || cp.key != token_key(l.tok.data(), cp.pos)) {
+        return nullptr;
+    }
+    const int64_t pt1_index_n =
+        (t.draft_on() && m_->draft_sparse) ? b->draft_pos : std::min(t.index_n(), cp.pos);
+    head.n_points = 2;
+    head.point[1] = { cp.pos, cp.key, pt1_index_n, b->gdn_steps, 0 };
+    return b;
+}
+
+int64_t prefiller::state_bytes(target & t, std::string & err) {
+    state_blob_head head;
+    state_points(t, head, err);
+    state_plan_in in;
+    if (!err.empty() || !state_plan_of(t, head, in, err)) {
+        return -1;
+    }
+    std::vector<state_blob_sec> secs;
+    int64_t                     total = 0;
+    return state_blob_plan(in, secs, total, err) ? total : -1;
+}
+
+bool prefiller::state_dump(target & t, uint8_t * dst, int64_t bytes, std::string & err) {
+    state_blob_head         head;
+    const checkpoint_blob * earlier = state_points(t, head, err);
+    state_plan_in           in;
+    if (!err.empty() || !state_plan_of(t, head, in, err)) {
+        return false;
+    }
+    checkpoint_blob live;
+    if (!capture(t, live, err)) {
+        return false;
+    }
+    std::vector<state_blob_sec> secs;
+    int64_t                     total = 0;
+    if (!state_blob_plan(in, secs, total, err)) {
+        return false;
+    }
+    if (dst == nullptr || total != bytes) {
+        return fail(err, "state dump: a buffer of " + std::to_string(bytes) + " bytes for a state of " +
+                             std::to_string(total));
+    }
+    const checkpoint_blob * point[state_max_points] = { &live, earlier };
+    state_blob_write(dst, head, secs);
+    const model::slot_scope bind(*m_, t.slot_index());
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "state dump: device", err)) {
+            return false;
+        }
+        cudaStream_t s = static_cast<cudaStream_t>(t.stream(c));
+        for (const state_blob_sec & sec : secs) {
+            if (sec.card != c) {
+                continue;
+            }
+            if (sec.cls == state_sec_checkpoint) {
+                const checkpoint_blob * b = point[sec.part];
+                if (b == nullptr || int64_t(b->card[c].size()) != sec.bytes) {
+                    return fail(err, "state dump: restore point " + std::to_string(sec.part) + " moved under the dump");
+                }
+                std::memcpy(dst + sec.offset, b->card[c].data(), size_t(sec.bytes));
+                continue;
+            }
+            const model::reserved_class * rc = m_->state_class(state_class_names()[size_t(sec.cls)]);
+            if (rc == nullptr || !cuda_ok(cudaMemcpyAsync(dst + sec.offset, rc->part_ptr(sec.part, c),
+                                                          size_t(sec.bytes), cudaMemcpyDeviceToHost, s),
+                                          "state dump: part", err)) {
+                return err.empty() ? fail(err, "state dump: a class went away") : false;
+            }
+        }
+        if (!cuda_ok(cudaStreamSynchronize(s), "state dump: sync", err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool prefiller::state_adopt(target &                     t,
+                            const uint8_t *              blob,
+                            int64_t                      bytes,
+                            const std::vector<int32_t> & tokens,
+                            int64_t &                    n,
+                            bool &                       touched,
+                            std::string &                err) {
+    err.clear();
+    n                   = 0;
+    touched             = false;
+    const int32_t owner = t.slot_index();
+    if (busy_[0] == owner || busy_[1] == owner) {
+        return fail(err, "state adopt: the slot's chunk is in progress");
+    }
+    state_blob_head             h;
+    std::vector<state_blob_sec> secs;
+    if (!state_blob_read(blob, bytes, h, secs, err)) {
+        return false;
+    }
+    state_plan_in in;
+    if (!state_plan_of(t, h, in, err) ||
+        !state_blob_adopt_check(h, secs, in, m_->kv_q8 ? state_kv_fmt::q8 : state_kv_fmt::bf16, err,
+                                m_->draft_kv_q8 ? state_draft_kv_fmt::q8 : state_draft_kv_fmt::f16,
+                                m_->idx_f16 ? state_idx_fmt::f16 : state_idx_fmt::f32)) {
+        return false;
+    }
+    const int32_t k = state_blob_point(h, tokens.data(), int64_t(tokens.size()), int64_t(tokens.size()));
+    if (k < 0) {
+        return fail(err, "state adopt: the " + std::to_string(tokens.size()) +
+                             " prefix tokens reach none of the blob's restore points");
+    }
+    const state_point & pt   = h.point[k];
+    const int64_t       need = in.ck_bytes[size_t(k)][0] + in.ck_bytes[size_t(k)][1];
+    // from here the slot is replaced: book and state go empty first, so a later failure leaves a colder slot only
+    touched = true;
+    book_.clear_owner(owner);
+    sync_pool();
+    if (!t.reset(err)) {
+        return false;
+    }
+    t.keep_images(0);  // the slot's images went with its old prefix
+    if (!make_room(need, -1)) {
+        return fail(err, "state adopt: the host budget has no room for the restore point's checkpoint");
+    }
+    const int32_t e = book_.slot_for(pt.pos, owner);
+    if (e < 0 || e >= book_.entries()) {
+        return fail(err, "state adopt: no book entry at " + std::to_string(pt.pos));
+    }
+    auto ck        = std::make_shared<checkpoint_blob>();
+    ck->pos        = pt.pos;
+    ck->key        = pt.key;
+    ck->win_sig    = win_sig_;
+    ck->gdn_steps  = pt.gdn_steps;
+    ck->target_pos = pt.pos;
+    ck->draft_pos  = (t.draft_on() && m_->draft_sparse) ? pt.index_n : 0;
+    const model::slot_scope bind(*m_, owner);
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "state adopt: device", err)) {
+            return false;
+        }
+        cudaStream_t s = static_cast<cudaStream_t>(t.stream(c));
+        for (const state_blob_sec & sec : secs) {
+            if (sec.card != c) {
+                continue;
+            }
+            if (sec.cls == state_sec_checkpoint) {
+                if (sec.part == k) {
+                    ck->card[c].assign(blob + sec.offset, blob + sec.offset + sec.bytes);
+                }
+                continue;
+            }
+            const char *                  name = state_class_names()[size_t(sec.cls)];
+            const model::reserved_class * rc   = m_->state_class(name);
+            if (rc == nullptr) {
+                return fail(err, "state adopt: a class went away");
+            }
+            // the rows below the restore point only: the read that follows writes the rest
+            const int64_t up = state_sec_bytes_at(sec, name, rc->plan.parts[size_t(sec.part)].name, h.cells, pt.pos);
+            if (up > 0 && !cuda_ok(cudaMemcpyAsync(rc->part_ptr(sec.part, c), blob + sec.offset, size_t(up),
+                                                   cudaMemcpyHostToDevice, s),
+                                   "state adopt: part", err)) {
+                return false;
+            }
+        }
+        if (!cuda_ok(cudaStreamSynchronize(s), "state adopt: sync", err)) {
+            return false;
+        }
+    }
+    t.adopt_index_n(std::min(pt.index_n, pt.pos));  // SP2: the draft index's rows came with the blob
+    pool_.put(e, std::move(ck));
+    book_.record(e, pt.pos, pt.key, owner);
+    n = pt.pos;
     return true;
 }
 
@@ -619,6 +1106,7 @@ bool prefiller::begin(target & t, const std::vector<int32_t> & all, int64_t n_re
         return fail(err, "prefill: no tokens");
     }
     const int32_t owner = t.slot_index(); // MU1: the slot's checkpoints only
+    sync_pool();
     const int32_t slot  = choose_checkpoint(book_, all, n_reuse, owner, t.images().empty() ? nullptr : &t.images());
     if (slot < 0) {
         book_.clear_owner(owner);
@@ -629,7 +1117,8 @@ bool prefiller::begin(target & t, const std::vector<int32_t> & all, int64_t n_re
         return true;
     }
     const int64_t c = book_.at(slot).pos;
-    if (!t.rewind(err) || !load(t, slot, err) || !t.restored(c, all, ck_gdn_steps_[size_t(slot)], err)) {
+    const checkpoint_blob * b = pool_.at(slot);
+    if (b == nullptr || !t.rewind(err) || !load(t, slot, err) || !t.restored(c, all, b->gdn_steps, err)) {
         book_.clear_owner(owner); // the slot's state is unknown
         return false;
     }
@@ -870,11 +1359,12 @@ bool prefiller::run_forced(target &                      t,
         }
         if (checkpoint_due(pos, to) && !t.images().cuts(pos)) {  // VIS1: none inside an image
             const int32_t slot = book_.slot_for(pos, t.slot_index());
-            if (!save(t, slot, err)) {
+            const uint64_t key = t.prompt_key(tok_.data(), pos);
+            if (!save(t, slot, pos, key, err)) {
                 book_.drop(slot);
                 return false;
             }
-            book_.record(slot, pos, t.prompt_key(tok_.data(), pos), t.slot_index());
+            record_saved(slot, pos, key, t.slot_index());
             cs.checkpoint = slot;
             ++s.checkpoints;
         }
@@ -993,11 +1483,12 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
         }
         if (checkpoint_due(pos, to) && !t.images().cuts(pos)) {  // VIS1: none inside an image
             const int32_t slot = book_.slot_for(pos, t.slot_index());
-            if (!save(t, slot, err)) {
+            const uint64_t key = t.prompt_key(tok_.data(), pos);
+            if (!save(t, slot, pos, key, err)) {
                 book_.drop(slot);
                 return false;
             }
-            book_.record(slot, pos, t.prompt_key(tok_.data(), pos), t.slot_index());
+            record_saved(slot, pos, key, t.slot_index());
             cs.checkpoint = slot;
             ++s.checkpoints;
         }
@@ -1061,7 +1552,16 @@ bool prefiller::chunk_window(target & t, model::prompt_path & pp, model::prompt_
 
 // ---- MU1: the multi-slot engine's resumable reads ----
 
-bool prefiller::init_lane(target & t, std::string & err) {
+float * prefiller::lane_host(std::string & err) {
+    void * h = nullptr;
+    if (lane_host_ == nullptr &&
+        cuda_ok(cudaHostAlloc(&h, size_t(model::lane_rows) * E * 4, cudaHostAllocPortable), "lane staging", err)) {
+        lane_host_ = static_cast<float *>(h);
+    }
+    return lane_host_;
+}
+
+bool prefiller::init_lane(target & t, bool host_staging, std::string & err) {
     const model::reserved_class * st = m_->state_class("other-reader staging (MU1)");
     if (st == nullptr || m_->state_class("other-reader arena (MU1)") == nullptr) {
         return fail(err, "prefill: the other-reader lane's classes are not reserved (MU1)");
@@ -1072,11 +1572,11 @@ bool prefiller::init_lane(target & t, std::string & err) {
             return fail(err, "prefill: the other-reader lane's staging is not reserved");
         }
     }
-    void * h = nullptr;
-    if (!cuda_ok(cudaHostAlloc(&h, size_t(model::lane_rows) * E * 4, cudaHostAllocPortable), "lane staging", err)) {
+    // F16P2b: a split stage's lane takes its rows from the main lane's staging (resident TP): no pinned host slot
+    // up front (lane_host() allocates one if a gather ever needs it)
+    if (host_staging && lane_host(err) == nullptr) {
         return false;
     }
-    lane_host_ = static_cast<float *>(h);
     pp2_ = std::make_unique<model::prompt_path>();
     model::pass_card * pc[2] = {&t.card(0), &t.card(1)};
     model::draft_card * dc[2] = {t.draft_on() ? &t.draft(0) : nullptr, t.draft_on() ? &t.draft(1) : nullptr};
@@ -1131,7 +1631,7 @@ bool prefiller::prefetch(target & t, const pf_job * now, const pf_job * next, st
 }
 
 bool prefiller::prefetch_rows(target & t, const pf_job * now, const pf_job * next, std::string & err) {
-    if (!resident(t)) {
+    if (!m_->win.ple() || !resident(t)) {
         return true;
     }
     want_job_ = next != nullptr ? next->id : 0; // job ids start at 1: 0 follows nobody
@@ -1290,7 +1790,8 @@ bool prefiller::job_start(target &      t,
         // the lane's one staging slot: its last reader (the lane's previous chunk) completed at that chunk's end.
         // FMU1 (resident TP): rows P staged in a main-lane slot are copied on the cards (the slot's readers recorded)
         const int32_t d = res ? staged(j.id, int64_t(j.chunk)) : int32_t(-1);
-        if (d < 0 && !gather_rows(pl, m_->ple_table, j.tok, ch.start, ch.rows, lane_host_, err)) {
+        if (d < 0 && (lane_host(err) == nullptr ||
+                      !gather_rows(pl, m_->ple_table, j.tok, ch.start, ch.rows, lane_host_, err))) {
             return false;
         }
         for (int32_t c = 0; c < 2; ++c) {
@@ -1433,7 +1934,8 @@ bool prefiller::job_finish_chunk(target & t, pf_job & j, bool & done, std::strin
     if (checkpoint_due(pos, j.to) && !t.images().cuts(pos)) {  // VIS1: none inside an image
         const int32_t slot = book_.slot_for(pos, j.slot);
         const auto    ts   = clk::now();
-        if (!save(t, slot, err)) {
+        const uint64_t key = t.prompt_key(j.tok.data(), pos);
+        if (!save(t, slot, pos, key, err)) {
             book_.drop(slot);
             return false;
         }
@@ -1443,7 +1945,7 @@ bool prefiller::job_finish_chunk(target & t, pf_job & j, bool & done, std::strin
                                  "slot " + std::to_string(j.slot) + " at " + std::to_string(pos) + " (entry " +
                                      std::to_string(slot) + ")");
         }
-        book_.record(slot, pos, t.prompt_key(j.tok.data(), pos), j.slot);
+        record_saved(slot, pos, key, j.slot);
         cs.checkpoint = slot;
         ++j.checkpoints;
         ++j.stats.checkpoints;

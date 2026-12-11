@@ -74,7 +74,9 @@ std::string hello_settings(int32_t                      k,
                            int32_t                      spec_d,
                            const std::string &          attention,
                            const std::vector<int32_t> & eog,
-                           bool                         images = false);  // VIS1: the front reads images
+                           bool                         images      = false,
+                           bool                         draft_kv_q8 = false,
+                           bool                         idx_f16     = false);
 std::string hello_hash(const std::string & text);
 
 // ---- the prompt crossing (prefiller's pf_stage) ----

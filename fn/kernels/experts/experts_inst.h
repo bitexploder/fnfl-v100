@@ -46,6 +46,8 @@
     X(q2_0, iq4_nl, 1)   /* layers 1,5,7,8,9,10,11,15,16,17,18,21,22,23,24,25,26,27,33,36,40,41,45 */                  \
     X(q2_0, q2_0, 3)     /* layers 3,6,12,13,14,19,20 */                                                               \
     X(iq4_nl, q2_0, 4)   /* layers 4 */                                                                                \
+    X(iq4_nl, q8_0, 0)   /* SC117 IQ3_XXS: Q8_0 shared down with IQ4_NL routed down (18 layers) */                     \
+    X(q2_0, q8_0, 1)     /* SC117 IQ3_XXS: Q8_0 shared down with Q2_0 routed down (30 layers) */                       \
     X(q8_0, q8_0, 48)    /* layer 48 (the MTP draft, DR1) */
 
 // ME1: the Unsloth UD-Q4_K_XL candidate's routed pairs (tickets/ME1/unsloth-q4-header-inventory.json, revision

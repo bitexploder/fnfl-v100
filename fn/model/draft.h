@@ -37,6 +37,10 @@
 namespace fn::model {
 
 constexpr int32_t draft_max_steps = 4; // d (SP2: 1..4)
+// F16P2: the joint draft step's and joint catch-up's most lanes. The draft step runs its lanes as one product's rows (B
+// <= 5) and the catch-up keeps each lane bitwise its lone launches (the integer joint products, U <= 4), so a joint
+// round of more members drafts and catches up as two groups (ceil and floor of n / 2; fn/runtime/runtime.cpp)
+constexpr int32_t draft_joint_lanes = 4;
 
 // one card's draft block resources
 struct draft_card {
@@ -44,8 +48,11 @@ struct draft_card {
     const uint8_t * head_w = nullptr;   // the draft head copy: 32,768 Q5_K rows, DP2's packed layout
     bool                head_q8     = false;     // TTTS2: its rows Q8_0 (UD-Q4_K_XL's output.weight)
     const int32_t * head_ids = nullptr; // their global IDs
-    uint16_t * k_cache = nullptr;       // F16 [max_cells][256] (layer 48's KV head of this card)
+    uint16_t * k_cache = nullptr;       // F16 [max_cells][256] or Q8 int8 [max_cells][256] (layer 48's KV head)
     uint16_t * v_cache = nullptr;
+    uint16_t * k_scale = nullptr;       // KVM1 (Q8 draft KV): FP16 [max_cells][64] column (null: F16)
+    uint16_t * v_scale = nullptr;
+    bool kv_q8 = false;
     int32_t max_cells = 0;
     float * carry_prev = nullptr; // [4][1280] the retained carry: the target's row before the round's first
     float * h_nextn = nullptr;    // [4][1280] the draft's hidden output (the head mixer's streams)
@@ -71,9 +78,11 @@ struct draft_card {
     // form); the catch-up adds the index key to its k/v product and writes the keys and pools the summaries
     // (fn::qsa::summary_update's round form). false: DR1's dense form; the index is neither read nor written.
     bool sparse = false;
-    draft_index_weights iw;        // card 0: the GGUF regions; card 1: the "draft index (SP2)" copies
-    uint16_t * idx_keys = nullptr; // BF16 [max_cells][128]
-    float * idx_summ = nullptr;    // tiled F32 summaries
+    draft_index_weights iw;        // card 0: the GGUF regions; card 1: engine-once "draft head copy (DR1)" copies
+    uint16_t * idx_keys = nullptr; // KVM1: 16-cell BF16 ring [16][128]
+    float * idx_summ = nullptr;    // tiled F32 or tile-interleaved FP16 summaries
+    bool idx_f16 = false;          // KVM1 (Stage 2B): tile-interleaved FP16 summaries
+    int32_t idx_stride = 0;        // tile-interleaved stride S = (N_s + 1) & ~1 when idx_f16
     int32_t * sel_depth = nullptr; // device: n_before - 1, step 0's select depth
 };
 

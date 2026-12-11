@@ -15,8 +15,11 @@
 //             f(x) = ((x >> 1) & 1) | ((x >> 2) & 2). A fragment read is 16 bytes (two k4 steps); each 8-lane phase
 //             reads rows {0..3, 8..11} or {4..7, 12..15} of a 16-row tile (A), or 4 columns (B), which f places in
 //             distinct bank groups.
-//   budget:   accumulators 8 MI NI F32 a thread, fragments MI + NI uint4, staging uint4s; checked by ptxas in each
-//             instantiating family.
+//   budget:   accumulators 8 MI NI F32 a thread, fragments NI + 1 uint4 (PF1: one m-tile's A fragment at a time),
+//             staging uint4s; checked by ptxas in each instantiating family.
+//   PF1:      the general CTA (gshape, gemm_main / gemm_epi / gemm_cta_g): WM x WN warps of MI x NI tiles, so the
+//             8-warp tiles (128 x 256 of 64 x 64 warps; 128 x 128 of 64 x 32, also HC's down). The same
+//             fragments, layout and K order: every output is bitwise any other tile's.
 // Rows past `rows` read zeros and are not handed to the epilogue; columns past `n` read zeros.
 
 #include <cuda_fp16.h>
@@ -83,7 +86,55 @@ template <int32_t BN, int32_t MI, int32_t NI = 2> struct shape {
     static constexpr int32_t smem    = 2 * stage;
 };
 
+// PF1: the general CTA, BM rows x BN columns of WM x WN warps, a warp MI m-tiles (16 rows) x NI n-tiles (16 columns):
+// WM = BM / (16 MI) warps down, WN = BN / (16 NI) across (shape<BN, MI, NI> is gshape<32 MI, BN, MI, NI>: two warps
+// down). The 8-warp tiles (adapted from 1Cat-vLLM's SM70 CUTLASS configuration, qwen38_prefill_cutlass.cu d04898a:
+// 128 x 256 x 32, warp 64 x 64 x 32, two stages): gshape<128, 256, 4, 4> (dense, HC's up) and gshape<128, 128, 4, 2>
+// (warp 64 x 32: the dense mid tile and HC's down, two CTAs an SM)
+template <int32_t BM, int32_t BN, int32_t MI, int32_t NI> struct gshape {
+    static constexpr int32_t rows    = BM;
+    static constexpr int32_t wm      = BM / (16 * MI);
+    static constexpr int32_t wn      = BN / (16 * NI);
+    static constexpr int32_t threads = wm * wn * 32;
+    static constexpr int32_t stage   = (BM + BN) * bk * 2;
+    static constexpr int32_t smem    = 2 * stage;
+    static_assert(wm * 16 * MI == BM && wn * 16 * NI == BN, "the warps tile the CTA");
+};
+
+// PF1: a grouped CTA order (CUTLASS's threadblock swizzle): the linear CTA index b over tm row tiles x tn column
+// tiles, column tiles fastest within groups of g row tiles, so a wave of CTAs shares a few row tiles' activations
+// and a band of the weights in L2 (row-tile-major order streams every weight column once a row tile)
+__device__ __forceinline__ void grouped_tile(int32_t b, int32_t tm, int32_t tn, int32_t g, int32_t & mt, int32_t & nt) {
+    const int32_t per   = g * tn;
+    const int32_t first = (b / per) * g;
+    const int32_t gs    = min(g, tm - first);
+    const int32_t in    = b - (b / per) * per;
+    mt                  = first + in % gs;
+    nt                  = in / gs;
+}
+
 namespace detail {
+
+// the CTA's linear index, read so the compiler recomputes what depends on it instead of keeping it live across a
+// main loop (PF1: a value kept across the loop spilled at the 128-register bound)
+__device__ __forceinline__ int32_t cta_x() {
+    uint32_t v;
+    asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(v));
+    return static_cast<int32_t>(v);
+}
+
+__device__ __forceinline__ int32_t tid_x() {
+    uint32_t v;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(v));
+    return static_cast<int32_t>(v);
+}
+
+// x, opaque to the compiler (so a value derived from it is recomputed, not kept live across a loop)
+__device__ __forceinline__ int32_t opaque(int32_t x) {
+    int32_t v;
+    asm volatile("mov.b32 %0, %1;" : "=r"(v) : "r"(x));
+    return v;
+}
 
 __device__ __forceinline__ int32_t swz(int32_t x) {
     return ((x >> 1) & 1) | ((x >> 2) & 2);
@@ -139,51 +190,44 @@ struct b_plain {
 //
 // Epi: __device__ void operator()(int32_t row, int32_t col0, const float (&v)[4]) const, called only for row < rows;
 // it masks the columns itself (col0 + {0, 1, 4, 5} against n).
-template <int32_t BN, int32_t MI, int32_t NI = 2, typename Epi, typename BL>
-__device__ __forceinline__ void gemm_cta_b(const problem & p,
-                                           int32_t         row0,
-                                           int32_t         col0,
-                                           uint8_t *       smem,
-                                           const Epi &     epi,
-                                           const BL &      bl) {
-    static_assert(BN == 64 || BN == 128, "BN 64 or 128");
+//
+// PF1: the main loop (gemm_main: the accumulators left in acc, tile mi * NI + ni) and the epilogue (gemm_epi) apart,
+// so a caller can stage the accumulators through shared memory itself (HC's up); gemm_cta_g is the two together.
+template <int32_t BM, int32_t BN, int32_t MI, int32_t NI, typename BL>
+__device__ __forceinline__ void gemm_main(const problem & p,
+                                          int32_t         row0,
+                                          int32_t         col0,
+                                          uint8_t *       smem,
+                                          const BL &      bl,
+                                          float (&acc)[MI * NI][8]) {
     static_assert(MI == 2 || MI == 4, "2 or 4 m-tiles a warp");
-    static_assert(NI == 2 || (NI == 4 && BN == 128), "2 n-tiles a warp, or 4 at BN 128");
-    using sh = shape<BN, MI, NI>;
-    constexpr int32_t bm     = sh::rows;
-    constexpr int32_t NT = NI * MI; // quadpair tiles a lane
+    static_assert(NI >= 2 && NI <= 5, "2 .. 5 n-tiles a warp");
+    using sh                 = gshape<BM, BN, MI, NI>;
     constexpr int32_t T      = sh::threads;
-    constexpr int32_t A_ITER = bm * 4 / T;  // 16-byte chunks a thread stages
-    constexpr int32_t B_ITER = BN * 4 / T;
+    constexpr int32_t A_N    = BM * 4;  // 16-byte chunks a stage
+    constexpr int32_t B_N    = BN * 4;
+    constexpr int32_t A_ITER = (A_N + T - 1) / T;
+    constexpr int32_t B_ITER = (B_N + T - 1) / T;
     constexpr int32_t SB     = sh::stage;
-    static_assert(A_ITER * T == bm * 4 && B_ITER * T == BN * 4, "even staging");
 
     const int32_t  tid  = static_cast<int32_t>(threadIdx.x);
     const int32_t  warp = tid >> 5, lane = tid & 31;
-    const int32_t  wm = warp & 1, wn = warp >> 1;
+    const int32_t  wm = warp % sh::wm, wn = warp / sh::wm;
     const int32_t  q  = (lane >> 2) & 3;
     const int32_t  ra = (lane & 3) | ((lane >> 2) & 4);  // the lane's A row / B column in its quadpair's 8
     const uint32_t s0 = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
 
-    // shared offsets of the lane's fragments (stage 0; the chunk index is XORed in per read)
-    uint32_t a_off[MI], b_off[NI];
-    int32_t a_swz[MI], b_swz[NI];
-#pragma unroll
-    for (int32_t mi = 0; mi < MI; ++mi) {
-        const int32_t row = 16 * MI * wm + 16 * mi + 8 * (q & 1) + ra;
-        a_off[mi]         = static_cast<uint32_t>(row * 64);
-        a_swz[mi]         = detail::swz(row);
-    }
-#pragma unroll
-    for (int32_t ni = 0; ni < NI; ++ni) {
-        const int32_t col = 16 * NI * wn + 16 * ni + 8 * (q >> 1) + ra;
-        b_off[ni]         = static_cast<uint32_t>(bm * 64 + col * 64);
-        b_swz[ni]         = detail::swz(col);
-    }
+    // shared offsets of the lane's fragments (stage 0). PF1: a lane's rows (columns) in every m-tile (n-tile) differ
+    // by multiples of 16, which leave the swizzle's row bits 1 and 3 alone, so one swizzle a lane and the tiles at
+    // constant offsets (immediates in the shared loads, not a register a tile)
+    const int32_t  a_row = 16 * MI * wm + 8 * (q & 1) + ra;
+    const int32_t  b_col = 16 * NI * wn + 8 * (q >> 1) + ra;
+    const uint32_t a_off = static_cast<uint32_t>(a_row * 64);
+    const uint32_t b_off0 = static_cast<uint32_t>(BM * 64 + b_col * 64);
+    const int32_t  a_swz = detail::swz(a_row), b_swz = detail::swz(b_col);
 
-    float acc[NT][8]; // tile mi * NI + ni
 #pragma unroll
-    for (int32_t t = 0; t < NT; ++t) {
+    for (int32_t t = 0; t < MI * NI; ++t) {
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
             acc[t][i] = 0.0f;
@@ -191,35 +235,43 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
     }
 
     uint4      sa[A_ITER], sb[B_ITER];
-    // the global reads of stage s into registers
+    // the global reads of stage s into registers (a chunk index past the stage's: none, when T does not divide it)
     const auto fetch = [&](int32_t s) {
         const int32_t k0 = s * bk;
 #pragma unroll
         for (int32_t i = 0; i < A_ITER; ++i) {
-            const int32_t ci  = tid + i * T;
-            const int32_t row = ci >> 2, c = ci & 3;
-            sa[i] = detail::load_a(p.a, p.rows, row0 + row, k0 + 8 * c);
+            const int32_t ci = tid + i * T;
+            if (A_N % T == 0 || ci < A_N) {
+                const int32_t row = ci >> 2, c = ci & 3;
+                sa[i] = detail::load_a(p.a, p.rows, row0 + row, k0 + 8 * c);
+            }
         }
 #pragma unroll
         for (int32_t i = 0; i < B_ITER; ++i) {
-            const int32_t ci  = tid + i * T;
-            const int32_t col = ci >> 2, c = ci & 3;
-            sb[i] = bl(col0 + col, k0 + 8 * c);
+            const int32_t ci = tid + i * T;
+            if (B_N % T == 0 || ci < B_N) {
+                const int32_t col = ci >> 2, c = ci & 3;
+                sb[i] = bl(col0 + col, k0 + 8 * c);
+            }
         }
     };
     const auto store = [&](int32_t buf) {
         const uint32_t base = s0 + static_cast<uint32_t>(buf * SB);
 #pragma unroll
         for (int32_t i = 0; i < A_ITER; ++i) {
-            const int32_t ci  = tid + i * T;
-            const int32_t row = ci >> 2, c = ci & 3;
-            detail::sts128(base + static_cast<uint32_t>(row * 64 + 16 * (c ^ detail::swz(row))), sa[i]);
+            const int32_t ci = tid + i * T;
+            if (A_N % T == 0 || ci < A_N) {
+                const int32_t row = ci >> 2, c = ci & 3;
+                detail::sts128(base + static_cast<uint32_t>(row * 64 + 16 * (c ^ detail::swz(row))), sa[i]);
+            }
         }
 #pragma unroll
         for (int32_t i = 0; i < B_ITER; ++i) {
-            const int32_t ci  = tid + i * T;
-            const int32_t col = ci >> 2, c = ci & 3;
-            detail::sts128(base + static_cast<uint32_t>(bm * 64 + col * 64 + 16 * (c ^ detail::swz(col))), sb[i]);
+            const int32_t ci = tid + i * T;
+            if (B_N % T == 0 || ci < B_N) {
+                const int32_t col = ci >> 2, c = ci & 3;
+                detail::sts128(base + static_cast<uint32_t>(BM * 64 + col * 64 + 16 * (c ^ detail::swz(col))), sb[i]);
+            }
         }
     };
 
@@ -234,29 +286,37 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
             fetch(s + 1);
         }
         const uint32_t base = s0 + static_cast<uint32_t>(buf * SB);
-#pragma unroll
+        // PF1: the B fragments' offset recomputed a stage from the thread index (a few integer operations against
+        // the stage's 4 MI NI m8n8k4 products a k4 step), not held: the 128-register bound spilled it
+        uint32_t b_off = b_off0;
+        if constexpr (MI * NI <= 8) {
+            const int32_t tq = detail::tid_x();
+            const int32_t lq = tq & 31;
+            b_off = static_cast<uint32_t>(BM * 64 + (16 * NI * ((tq >> 5) / sh::wm) + 8 * (((lq >> 2) & 3) >> 1) +
+                                                     ((lq & 3) | ((lq >> 2) & 4))) * 64);
+        }
+        // PF1 (researcher's audit): the chunks not unrolled, so one chunk's B fragments are live at a time (the
+        // K order unchanged; c indexes no register array)
+#pragma unroll 1
         for (int32_t c = 0; c < 4; ++c) {  // a 16-byte chunk: k4 steps 2c, 2c + 1
-            uint4 bf[NI], af[MI];
+            uint4          bf[NI];
+            const uint32_t ba = base + b_off + static_cast<uint32_t>(16 * (c ^ b_swz));
+            const uint32_t aa = base + a_off + static_cast<uint32_t>(16 * (c ^ a_swz));
 #pragma unroll
             for (int32_t ni = 0; ni < NI; ++ni) {
-                bf[ni] = detail::lds128(base + b_off[ni] + static_cast<uint32_t>(16 * (c ^ b_swz[ni])));
+                bf[ni] = detail::lds128(ba + static_cast<uint32_t>(ni * 16 * 64));
             }
+            // PF1: an m-tile's A fragment at a time (each accumulator still takes k4 step 2c, then 2c + 1)
 #pragma unroll
             for (int32_t mi = 0; mi < MI; ++mi) {
-                af[mi] = detail::lds128(base + a_off[mi] + static_cast<uint32_t>(16 * (c ^ a_swz[mi])));
-            }
-#pragma unroll
-            for (int32_t mi = 0; mi < MI; ++mi) {
+                const uint4 af = detail::lds128(aa + static_cast<uint32_t>(mi * 16 * 64));
 #pragma unroll
                 for (int32_t ni = 0; ni < NI; ++ni) {
-                    detail::mma884(acc[NI * mi + ni], af[mi].x, af[mi].y, bf[ni].x, bf[ni].y);
+                    detail::mma884(acc[NI * mi + ni], af.x, af.y, bf[ni].x, bf[ni].y);
                 }
-            }
-#pragma unroll
-            for (int32_t mi = 0; mi < MI; ++mi) {
 #pragma unroll
                 for (int32_t ni = 0; ni < NI; ++ni) {
-                    detail::mma884(acc[NI * mi + ni], af[mi].z, af[mi].w, bf[ni].z, bf[ni].w);
+                    detail::mma884(acc[NI * mi + ni], af.z, af.w, bf[ni].z, bf[ni].w);
                 }
             }
         }
@@ -265,25 +325,74 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
         }
         __syncthreads();
     }
+}
 
-    // the lane's rows in a quadpair tile: lr + {0, 2}; columns cc + {0, 1, 4, 5}
-    const int32_t lr = ((lane & 16) ? 4 : 0) | (lane & 1);
-    const int32_t cc = 2 * ((lane >> 1) & 1);
+// the CTA-relative row of accumulator tile mi's half rh (0, 1) of the lane, and the CTA-relative first column of
+// tile ni (the lane's four columns that, + 1, + 4, + 5)
+template <int32_t BM, int32_t BN, int32_t MI, int32_t NI>
+__device__ __forceinline__ int32_t acc_row(int32_t mi, int32_t rh) {
+    using sh            = gshape<BM, BN, MI, NI>;
+    const int32_t tid   = detail::tid_x();  // recomputed after the main loop, not kept live across it
+    const int32_t warp  = tid >> 5, lane = tid & 31;
+    const int32_t q     = (lane >> 2) & 3;
+    const int32_t lr    = ((lane & 16) ? 4 : 0) | (lane & 1);
+    return 16 * MI * (warp % sh::wm) + 16 * mi + 8 * (q & 1) + lr + 2 * rh;
+}
+
+template <int32_t BM, int32_t BN, int32_t MI, int32_t NI> __device__ __forceinline__ int32_t acc_col(int32_t ni) {
+    using sh           = gshape<BM, BN, MI, NI>;
+    const int32_t tid  = detail::tid_x();
+    const int32_t warp = tid >> 5, lane = tid & 31;
+    const int32_t q    = (lane >> 2) & 3;
+    return 16 * NI * (warp / sh::wm) + 16 * ni + 8 * (q >> 1) + 2 * ((lane >> 1) & 1);
+}
+
+template <int32_t BM, int32_t BN, int32_t MI, int32_t NI, typename Epi>
+__device__ __forceinline__ void gemm_epi(const problem & p,
+                                         int32_t         row0,
+                                         int32_t         col0,
+                                         const float (&acc)[MI * NI][8],
+                                         const Epi & epi) {
 #pragma unroll
     for (int32_t mi = 0; mi < MI; ++mi) {
 #pragma unroll
         for (int32_t rh = 0; rh < 2; ++rh) {
-            const int32_t row = row0 + 16 * MI * wm + 16 * mi + 8 * (q & 1) + lr + 2 * rh;
+            const int32_t row = row0 + acc_row<BM, BN, MI, NI>(mi, rh);
             if (row < p.rows) {
 #pragma unroll
                 for (int32_t ni = 0; ni < NI; ++ni) {
-                    const float * t = acc[NI * mi + ni];
+                    const float * t    = acc[NI * mi + ni];
                     const float   v[4] = { t[2 * rh], t[2 * rh + 1], t[2 * rh + 4], t[2 * rh + 5] };
-                    epi(row, col0 + 16 * NI * wn + 16 * ni + 8 * (q >> 1) + cc, v);
+                    epi(row, col0 + acc_col<BM, BN, MI, NI>(ni), v);
                 }
             }
         }
     }
+}
+
+template <int32_t BM, int32_t BN, int32_t MI, int32_t NI, typename Epi, typename BL>
+__device__ __forceinline__ void gemm_cta_g(const problem & p,
+                                           int32_t         row0,
+                                           int32_t         col0,
+                                           uint8_t *       smem,
+                                           const Epi &     epi,
+                                           const BL &      bl) {
+    float acc[MI * NI][8];
+    gemm_main<BM, BN, MI, NI>(p, row0, col0, smem, bl, acc);
+    gemm_epi<BM, BN, MI, NI>(p, row0, col0, acc, epi);
+}
+
+// the two-warps-down CTA (PB3's shapes)
+template <int32_t BN, int32_t MI, int32_t NI = 2, typename Epi, typename BL>
+__device__ __forceinline__ void gemm_cta_b(const problem & p,
+                                           int32_t         row0,
+                                           int32_t         col0,
+                                           uint8_t *       smem,
+                                           const Epi &     epi,
+                                           const BL &      bl) {
+    static_assert(BN == 64 || BN == 128, "BN 64 or 128");
+    static_assert(NI == 2 || (NI == 4 && BN == 128), "2 n-tiles a warp, or 4 at BN 128");
+    gemm_cta_g<32 * MI, BN, MI, NI>(p, row0, col0, smem, epi, bl);
 }
 
 template <int32_t BN, int32_t MI, int32_t NI = 2, typename Epi>

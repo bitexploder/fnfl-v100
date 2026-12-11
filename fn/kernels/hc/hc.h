@@ -228,6 +228,9 @@ bool sub(int32_t rows, int32_t mode, const sub_args & a, void * stream);
 bool head_sub(int32_t rows, int32_t mode, const sub_args & a, void * stream);
 
 // ---- FMU2: a joint round's sublayer, lanes of max_rows rows, one launch ----
+// F16P2: the BF16 and Q8_0 joint forms (sub_joint, head_sub_joint, sub_joint_q8) stay at 2 .. 4 lanes (the target's HC
+// is FP16 since F16P1, whose lanes forms take 2 .. 8)
+constexpr int32_t sub_joint_max_lanes = 4;
 // One cooperative launch a card (sub's grid and block) for 2..4 lanes on one weight set, a[k] lane k's sub arguments
 // at max_rows (its own inputs, outputs, X-HC and X-HMIX slots and error word: each lane its own ring). Build order
 // item 1 (Fable review 2): one weight stream. Each warp holds its weight rows (down 5, up 8) widened to F32 for every
@@ -360,5 +363,23 @@ bool sub_joint_q8(int32_t          lanes,
                   const uint8_t *  w_down,
                   const uint8_t *  w_up,
                   void *           stream);
+
+// ---- F16P1 (QFFL7 7A): the down and up phases on the FP16 tensor cores (hc_f16.cu) ----
+// down2, up2 and their head forms with the weights in IEEE FP16 bits (uint16_t) in the BF16 layouts above (w_down
+// [4][324][1280], head [4][320][1280]; w_up [1280][4][320]), converted once at load from the file's Q8_0, BF16 or F32
+// (loader.cpp). The same arguments, slots, X-HC and X-HMIX protocol and outputs as down2 / up2 (arm 0's run-aligned
+// X-HMIX writes; up2_args::runs is not read); the numerical contract is hc_f16.cu's (FP16 tensor-core products with
+// F32 sums, bound 2e-3 against FP64). down: grid (11, 4) of 512 threads (head (10, 4)); up: 40 blocks of 512 threads,
+// a single wave each. Rows 1 .. 5. The lanes forms run 2 .. 8 lanes (F16P2) at 2 .. 5 rows (one weight set, every lane
+// on one card) in one launch, each lane's outputs bitwise its lone launch's. False, with nothing enqueued, for an
+// unsupported row or lane count or a null or misaligned pointer; false after a failed launch submission.
+bool down2_f16(int32_t rows, const down2_args & a, void * stream);
+bool up2_f16(int32_t rows, const up2_args & a, void * stream);
+bool head_down2_f16(int32_t rows, const down2_args & a, void * stream);
+bool head_up2_f16(int32_t rows, const up2_args & a, void * stream);
+bool down2_f16_lanes(int32_t lanes, int32_t rows, const down2_args * a, void * stream);
+bool up2_f16_lanes(int32_t lanes, int32_t rows, const up2_args * a, void * stream);
+bool head_down2_f16_lanes(int32_t lanes, int32_t rows, const down2_args * a, void * stream);
+bool head_up2_f16_lanes(int32_t lanes, int32_t rows, const up2_args * a, void * stream);
 
 } // namespace fn::hc

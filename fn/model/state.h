@@ -90,9 +90,17 @@ struct state_params {
     // full norms only (the prompt path reads the peer's HC and PLE tensors where they are resident)
     bool single = false;
     // KV8 (--fnfl-kv-format q8; the switch ends at KV8's disposition): "target KV (K0)" in the 8-bit format: each
-    // QSA layer's K and V int8 codes [cells][256], then the parts "K scales" and "V scales", FP16 [cells][64], cell-major
-    // (cell c, QSA layer o, group g at [c * 64 + 4 o + g]; fn/kernels/qsa/kv_q8.cuh). Two devices, resident only
+    // QSA layer's K and V int8 codes [cells][256], then the scale parts ("K scales" and "V scales", or one merged
+    // "KV scales" when <= 8 Q8 attention layers on the box), FP16 [cells][64], cell-major (fn/kernels/qsa/kv_q8.cuh).
     bool kv_q8 = false;
+    // KVM1: sparse draft attention reserves "draft index (SP2)", "L48 key ring", card-1 indexer weight copies and
+    // "select depth"; dense draft omits all of them
+    bool draft_sparse = true;
+    // KVM1 Stage 2A (--fnfl-draft-kv-format): Q8 draft KV (int8 codes; scales packed into target KV's free layer
+    // ordinal when kv_q8 is true, or standalone "L48 KV scales" when target is BF16)
+    bool draft_kv_q8 = false;
+    // KVM1 Stage 2B (--fnfl-index-format f16): tile-interleaved FP16 summaries across owned layers
+    bool idx_f16 = false;
     window  win;  // TTTS1: the box's layers and extras (whole by default)
     // TTTS2: output.weight is Q8_0 (UD-Q4_K_XL): the draft head copy holds Q8_0 rows (head::draft_head_bytes)
     bool            head_q8    = false;
@@ -113,9 +121,19 @@ int64_t pass_head_bytes();   // the head's moments, mixed half, full row and gre
 // up to five records (the selector's live steps), 1,572,864 + 82,560 bytes
 int64_t checkpoint_bytes(const state_params & p);
 
-// the per-cell bytes of the classes that grow with capacity, per card (KV, draft KV, index keys and summaries); KV8:
-// kv_q8 the 8-bit target KV's (codes and the 128-byte scale rows)
-int64_t           bytes_per_cell(int32_t card, bool kv_q8 = false, const window & w = window());
+// the per-cell bytes of the classes that grow with capacity, per card (KV, draft KV, summaries); KVM1: raw index keys
+// are fixed 16-cell rings (0 bytes/cell); split Q8 merges K+V scales into one part when <= 8 Q8 layers on the box
+int64_t bytes_per_cell(int32_t        card,
+                       bool           kv_q8        = false,
+                       const window & w            = window(),
+                       bool           draft_sparse = true,
+                       bool           draft_kv_q8  = false,
+                       bool           idx_f16      = false);
+// KVM1: count of QSA layers in window w (total, and owned by card)
+int32_t window_qsa_layers(const window & w);
+int32_t window_index_owned(const window & w, int32_t card);
+// KVM1: whether target KV Q8 scales merge K and V into one "KV scales" part (<= 8 Q8 attention layers on the box)
+bool kv_q8_scales_merged(const window & w, bool draft_kv_q8 = false);
 // KV8: the FP16 scales a cell in each of the q8 scale parts (12 QSA layers x 4 groups of 64, padded to 64: 128 bytes,
 // so a 16,384-cell page's slice is 2 MiB, the VMM granularity)
 constexpr int32_t kv_q8_scale_stride = 64;
@@ -174,6 +192,12 @@ struct vision_params {
     // one box (it drafts over the rows it supplies): the weights class's image-token row on each card, the draft's
     // input at image rows (vision_service::token_row; the split's back embeds the tokens itself)
     bool    token_row    = false;
+    // VIS1B (Route B, --fnfl-mmproj-host): the projector lives in host memory. "vision weights (VIS1)" reserves no
+    // weight bytes and "vision work (VIS1)" no scratch (the token-row sliver and the lane parts stay); a card's
+    // share is borrowed from the device when the service's image queue gains work and returned when it drains
+    // (vision_service::borrow / unborrow). The fourth class is host-pinned: each card's converted share, the exact
+    // bytes upload produces (vision::weight_bytes a card), read back by one flat H2D copy at each borrow
+    bool host_weights = false;
 };
 
 // the image-token row (vision_params::token_row), each card: the token (int32) and the embed error word, then

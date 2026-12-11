@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+
 #include <cstdint>
 
 namespace fn::gdn {
@@ -352,12 +354,13 @@ template <int32_t B> __global__ void __launch_bounds__(threads, 2) core_kernel(c
 
 // FMS2 (build item 3, W3): the joint verify round's lanes in one launch, grid.y = U: lane blockIdx.y's 144 blocks are
 // core_kernel's on its own arguments (its rows, state, records, selector, outputs and workspace counters)
-struct core_lanes_kargs {
-    core_args a[fn::xchg::max_lanes];
+// F16P2b: N lane slots (fn::xchg::lanes_cap)
+template <int N> struct core_lanes_kargs {
+    core_args a[N];
 };
 
-template <int32_t B>
-__global__ void __launch_bounds__(threads, 2) core_lanes_kernel(const __grid_constant__ core_lanes_kargs p) {
+template <int32_t B, int N>
+__global__ void __launch_bounds__(threads, 2) core_lanes_kernel(const __grid_constant__ core_lanes_kargs<N> p) {
     core_body<B>(p.a[blockIdx.y]);
 }
 
@@ -443,33 +446,41 @@ bool core(const core_args & a, void * stream) {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+template <int N> void launch_core_lanes(int32_t lanes, const core_args * a, cudaStream_t st) {
+    core_lanes_kargs<N> p = {};
+    std::copy_n(a, lanes, p.a);
+    const dim3 grid(n_block, lanes);
+    switch (a[0].rows) {
+        case 2:
+            core_lanes_kernel<2, N><<<grid, threads, 0, st>>>(p);
+            break;
+        case 3:
+            core_lanes_kernel<3, N><<<grid, threads, 0, st>>>(p);
+            break;
+        case 4:
+            core_lanes_kernel<4, N><<<grid, threads, 0, st>>>(p);
+            break;
+        default:
+            core_lanes_kernel<max_rows, N><<<grid, threads, 0, st>>>(p);
+            break;
+    }
+}
+
 bool core_lanes(int32_t lanes, const core_args * a, void * stream) {
     if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || stream == nullptr) {
         return false;
     }
-    core_lanes_kargs p = {};
-    const int32_t    rows = a[0].rows;
+    const int32_t rows = a[0].rows;
     for (int32_t u = 0; u < lanes; ++u) {
         if (!core_ok(a[u]) || a[u].rows != rows || rows < 2) {  // FMS13: every lane at the round's R = d + 1
             return false;
         }
-        p.a[u] = a[u];
     }
-    const dim3         grid(n_block, lanes);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    switch (rows) {
-        case 2:
-            core_lanes_kernel<2><<<grid, threads, 0, st>>>(p);
-            break;
-        case 3:
-            core_lanes_kernel<3><<<grid, threads, 0, st>>>(p);
-            break;
-        case 4:
-            core_lanes_kernel<4><<<grid, threads, 0, st>>>(p);
-            break;
-        default:
-            core_lanes_kernel<max_rows><<<grid, threads, 0, st>>>(p);
-            break;
+    if (fn::xchg::lanes_cap(lanes) == fn::xchg::narrow_lanes) {  // F16P2b: F16P1's parameter bytes up to 4 lanes
+        launch_core_lanes<fn::xchg::narrow_lanes>(lanes, a, st);
+    } else {
+        launch_core_lanes<fn::xchg::max_lanes>(lanes, a, st);
     }
     return cudaPeekAtLastError() == cudaSuccess;
 }
@@ -519,7 +530,9 @@ bool resources(int32_t rows, core_resources & out) {
 }
 
 bool lanes_resources(int32_t lanes, core_resources & out) {
-    const void * kf = reinterpret_cast<const void *>(&core_lanes_kernel<max_rows>);
+    const void * kf = fn::xchg::lanes_cap(lanes) == fn::xchg::narrow_lanes ?
+                          reinterpret_cast<const void *>(&core_lanes_kernel<max_rows, fn::xchg::narrow_lanes>) :
+                          reinterpret_cast<const void *>(&core_lanes_kernel<max_rows, fn::xchg::max_lanes>);
     cudaFuncAttributes fa = {};
     int32_t per_sm = 0;
     if (lanes < 2 || lanes > fn::xchg::max_lanes || cudaFuncGetAttributes(&fa, kf) != cudaSuccess ||

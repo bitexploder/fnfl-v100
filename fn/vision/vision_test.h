@@ -78,6 +78,11 @@ int run_encoder(const std::string &              mmproj,
                 int32_t                          threads,
                 bool                             fp64);
 int run_cap(const std::string & mmproj, const std::string & image, int32_t device);
+// VIS1B (keberhart s4, s5): the resident upload, the host route (the share's bytes from pinned memory into a borrowed
+// arena) and the stream route (one block's stage at a time) encode the same rows bitwise; each borrow gives the card's
+// memory back; a borrow that fails part way frees what it took
+int run_routes(const std::string & mmproj, const std::string & image, int32_t device,
+               const std::vector<std::string> & extra = {});
 int run_resources(int32_t device);
 
 }  // namespace fn::vision::test

@@ -387,7 +387,7 @@ bool rig::init() {
             for (size_t i = 0; i < kn.size(); ++i) {
                 kn[i] = 1.0f + val(cs + 15, i, 0.2f);
             }
-            ok = c.alloc(c.keys, size_t(cap) * IK * 2, "keys") && c.alloc(c.k_norm, size_t(IK) * 4, "k_norm") &&
+            ok = c.alloc(c.keys, fn::qsa::key_ring_bytes, "keys") && c.alloc(c.k_norm, size_t(IK) * 4, "k_norm") &&
                  c.put(c.k_norm, kn, "k_norm") &&
                  c.alloc(c.summ, fn::qsa::summary_bytes(cap / fn::qsa::ratio), "summaries") &&
                  c.alloc(c.ik, size_t(max_rows) * IK * 4, "ik");
@@ -738,10 +738,13 @@ bool rig::snapshot(const ledger & l, snap & s) {
         s.h[size_t{3} * size_t(c.r) + 2] = hash_bytes(3, p.data(), p.size() * 4);
     }
     card & c = c_[0];
-    std::vector<uint16_t> k(size_t(l.n) * IK);
+    const int32_t tail = static_cast<int32_t>(l.n % fn::qsa::ratio);
+    const int32_t base = static_cast<int32_t>((l.n - tail) & fn::qsa::key_ring_mask);
+    std::vector<uint16_t> k(size_t(tail) * IK);
     std::vector<float> sm(fn::qsa::summary_bytes(cap / fn::qsa::ratio) / 4);
     if (!cuda_ok(cudaSetDevice(c.dev), "device") ||
-        (l.n > 0 && !cuda_ok(cudaMemcpy(k.data(), c.keys, k.size() * 2, cudaMemcpyDeviceToHost), "keys")) ||
+        (tail > 0 && !cuda_ok(cudaMemcpy(k.data(), c.keys + size_t(base) * IK, k.size() * 2, cudaMemcpyDeviceToHost),
+                              "keys")) ||
         !cuda_ok(cudaMemcpy(sm.data(), c.summ, sm.size() * 4, cudaMemcpyDeviceToHost), "summaries")) {
         return false;
     }
@@ -766,7 +769,7 @@ bool rig::zero_state() {
             !cuda_ok(cudaMemset(c.gdn_rec, 0, size_t(fn::gdn::records_bytes)), "zero") ||
             !cuda_ok(cudaMemset(c.gdn_hist, 0, size_t(rd::n_version) * hv * 4), "zero") ||
             !cuda_ok(cudaMemset(c.ple_hist, 0, size_t(rd::n_version) * pv * 4), "zero") ||
-            (c.r == 0 && (!cuda_ok(cudaMemset(c.keys, 0, size_t(cap) * IK * 2), "zero") ||
+            (c.r == 0 && (!cuda_ok(cudaMemset(c.keys, 0, size_t(fn::qsa::key_ring_cells) * IK * 2), "zero") ||
                           !cuda_ok(cudaMemset(c.summ, 0, fn::qsa::summary_bytes(cap / fn::qsa::ratio)), "zero")))) {
             return false;
         }
@@ -784,7 +787,7 @@ bool rig::save(std::vector<std::vector<uint8_t>> & blob) {
             {c.gdn_hist, size_t(rd::n_version) * hv * 4},
             {c.ple_hist, size_t(rd::n_version) * pv * 4},
             {&c.rst->cur, 8}, // cur, then the GDN selector (rd::state)
-            {c.keys, c.r == 0 ? size_t(cap) * IK * 2 : 0},
+            {c.keys, c.r == 0 ? size_t(fn::qsa::key_ring_cells) * IK * 2 : 0},
             {c.summ, c.r == 0 ? fn::qsa::summary_bytes(cap / fn::qsa::ratio) : 0}};
         for (const auto & [p, n] : parts) {
             blob.emplace_back(n);
@@ -1041,12 +1044,14 @@ int fnfl_state_test_mu1(const std::string & run,
                         int32_t             dev0,
                         int32_t             dev1,
                         bool                kv_q8,
+                        bool                draft_kv_q8,
+                        bool                idx_f16,
                         const std::string & nodes,
                         bool                x16,
                         int32_t             spec_d);                                      // slots_gpu_test.cpp
 int fnfl_state_test_mxmu1(const std::string & run, int32_t dev);                          // slots_gpu_test.cpp (MXMU1)
 
-int fnfl_state_test(int argc, char ** argv, bool kv_q8) {
+int fnfl_state_test(int argc, char ** argv, bool kv_q8, bool draft_kv_q8, bool idx_f16) {
     const std::string mode = argc >= 3 ? argv[2] : "all";
     const std::string run = argc >= 4 ? argv[3] : "graph";
     const int32_t dev0 = argc >= 5 ? atoi(argv[4]) : 0;
@@ -1089,7 +1094,7 @@ int fnfl_state_test(int argc, char ** argv, bool kv_q8) {
                     "[DEV0] [DEV1] [--nodes DIR] [--joint-x16 on|off] [--spec-d 1..4] (two distinct cards)\n");
             return 2;
         }
-        return fnfl_state_test_mu1(run, dev0, dev1, kv_q8, nodes, x16, spec_d);
+        return fnfl_state_test_mu1(run, dev0, dev1, kv_q8, draft_kv_q8, idx_f16, nodes, x16, spec_d);
     }
     if ((mode != "all" && !san) || (run != "graph" && run != "eager") || dev0 == dev1) {
         fprintf(stderr, "state-test: [all|san] [graph|eager] [DEV0] [DEV1] (two distinct cards)\n");

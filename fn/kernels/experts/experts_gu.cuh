@@ -11,6 +11,7 @@
 #include "fn/kernels/experts/profiles.h"
 #include "fn/xchg/xchg.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <type_traits>
 
@@ -1118,8 +1119,14 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_pair(const __g
 // FMU2 (build item 1, experts.h gate_up_lanes): a joint round's lanes in one 72-block launch: block i runs lane
 // k = i / NB as its block i % NB of NB (the deal over NB blocks, NB = 72 / lanes), on that lane's arguments read in
 // place (__grid_constant__); every other part is gate_up_kernel_u's body. X false only (resident weights)
+// F16P2b: a launch's lanes (gu_lanes_launch at most: experts.cu runs 5 .. 8 lanes as two launches), so the kernel's
+// argument keeps F16P1's four slots
+struct gate_up_lanes_kargs {
+    gate_up_args s[gu_lanes_launch];
+};
+
 template <typename FAM, int B, int DEPTH, int NB>
-__global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_lanes(const __grid_constant__ gate_up_lanes_args p) {
+__global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_lanes(const __grid_constant__ gate_up_lanes_kargs p) {
     constexpr bool X = false;
     const int32_t ln = static_cast<int32_t>(blockIdx.x) / NB;
     const gate_up_args & a = p.s[ln];
@@ -1651,7 +1658,9 @@ template <typename FAM, int B, int NB> bool launch_gate_up_lanes(const gate_up_l
     if (!detail::smem_attr_once(attr_done, k, smem)) {
         return false;
     }
-    gate_up_kernel_u_lanes<FAM, B, gu_depth, NB><<<n_sm, gu_threads, smem, st>>>(a);
+    gate_up_lanes_kargs p = {};
+    std::copy_n(a.s, gu_lanes_launch, p.s);
+    gate_up_kernel_u_lanes<FAM, B, gu_depth, NB><<<n_sm, gu_threads, smem, st>>>(p);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

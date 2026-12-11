@@ -960,8 +960,11 @@ bool dump_post_prefill_state(rt::target & t, md::model & m, const state_hash & s
                 ok = ok && get(vu, st.v_cache, size_t(n) * md::kv_head_dim) &&
                      fwrite(vu.data(), 2, vu.size(), f_qv) == vu.size();
                 if (st.idx_keys != nullptr) {
-                    ok = ok && get(vu, st.idx_keys, size_t(n) * fn::qsa::head_dim) &&
-                         fwrite(vu.data(), 2, vu.size(), f_ik) == vu.size();
+                    const int32_t tail = static_cast<int32_t>(n % fn::qsa::ratio);
+                    const int32_t base = static_cast<int32_t>((n - tail) & fn::qsa::key_ring_mask);
+                    ok = ok && (tail == 0 || (get(vu, st.idx_keys + size_t(base) * fn::qsa::head_dim,
+                                                  size_t(tail) * fn::qsa::head_dim) &&
+                                              fwrite(vu.data(), 2, vu.size(), f_ik) == vu.size()));
                     ok = ok && get(vf, st.idx_summaries, fn::qsa::summary_bytes(blocks) / 4) &&
                          fwrite(vf.data(), 4, vf.size(), f_is) == vf.size();
                 }
@@ -1732,7 +1735,8 @@ bool read_draft(rt::target & t, md::model & m, draft_arrays & d) {
         }
         if (t.draft_sparse()) {
             const int32_t nb = fn::qsa::blocks_complete(static_cast<int32_t>(d.n));
-            if (!get(d.ik[c], static_cast<const uint16_t *>(t.draft(c).idx_keys), size_t(d.n) * fn::qsa::head_dim) ||
+            if (!get(d.ik[c], static_cast<const uint16_t *>(t.draft(c).idx_keys),
+                     size_t(fn::qsa::key_ring_cells) * fn::qsa::head_dim) ||
                 !get(d.sm[c], static_cast<const float *>(t.draft(c).idx_summ), fn::qsa::summary_bytes(nb) / 4)) {
                 return false;
             }
@@ -3071,7 +3075,7 @@ int vcheck_mode(const fnfl_target_args & a, verdicts & v) {
                     !cuda_ok(cudaMemset(d.k_cache, 0xff, size_t(N) * vc_HD * 2), "poison K") ||
                     !cuda_ok(cudaMemset(d.v_cache, 0xff, size_t(N) * vc_HD * 2), "poison V") ||
                     (sparse &&
-                     !cuda_ok(cudaMemset(d.idx_keys, 0xff, size_t(N) * fn::qsa::head_dim * 2), "poison keys")) ||
+                     !cuda_ok(cudaMemset(d.idx_keys, 0xff, fn::qsa::key_ring_bytes), "poison keys")) ||
                     (sparse &&
                      !cuda_ok(cudaMemset(d.idx_summ, 0xff, fn::qsa::summary_bytes(N / 4)), "poison summaries")) ||
                     !cuda_ok(cudaDeviceSynchronize(), "prepare")) {

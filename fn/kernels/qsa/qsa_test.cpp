@@ -962,6 +962,152 @@ bool run_case(const case_data & cd, cudaStream_t st, const oracle & orc, checker
     return true;
 }
 
+// KVM1 Stage 1 + Stage 2B: 16-cell BF16 key ring wrap-around & rollback (j=0..5), and tile-interleaved FP16 summaries
+// (f16=true, f16_stride=8) with QI-11 overlap & score error reported against F32.
+bool test_kvm1_ring_and_f16(cudaStream_t st, const oracle & orc, checker & ck) {
+    const q::rope_params rp = q::model_rope();
+    // 1) 16-cell ring wrap-around + mid-block rollback (cells 0..31 written 4 at a time, plus overwrite/rollback)
+    {
+        const case_data cd = make_synthetic(28, 4); // 32 cells = 8 blocks = 2 full 16-cell ring wraps
+        dev_buf<uint16_t> ring(q::key_ring_cells * HD);
+        dev_buf<float> kn(HD), sum_ring(q::summary_bytes(8) / 4), sum_lin(q::summary_bytes(8) / 4);
+        dev_buf<uint16_t> lin(cd.keys.size());
+        if (!ring.p || !kn.p || !sum_ring.p || !sum_lin.p || !lin.p || !kn.put(cd.k_norm, st) ||
+            !lin.put(cd.keys, st) || !cuda_ok(cudaMemsetAsync(sum_ring.p, 0, sum_ring.n * 4, st), "z1") ||
+            !cuda_ok(cudaMemsetAsync(sum_lin.p, 0, sum_lin.n * 4, st), "z2")) {
+            return false;
+        }
+        q::update_args ul = {lin.p, kn.p, sum_lin.p, 0, 8, rp, 0};
+        if (!q::summary_update(ul, st)) {
+            return false;
+        }
+        // write block by block into the 16-cell ring; at b == 5 rollback 1 cell (overwrite ring slot) and continue
+        for (int32_t b = 0; b < 8; ++b) {
+            for (int32_t r = 0; r < R; ++r) {
+                const int32_t cell = b * R + r;
+                const size_t dst = size_t(cell & q::key_ring_mask) * HD;
+                if (!cuda_ok(cudaMemcpyAsync(ring.p + dst, &cd.keys[size_t(cell) * HD], HD * 2,
+                                             cudaMemcpyHostToDevice, st),
+                             "ring cell")) {
+                    return false;
+                }
+            }
+            q::update_args ur = {ring.p, kn.p, sum_ring.p, b, 1, rp, 0};
+            ur.key_ring = true;
+            if (!q::summary_update(ur, st)) {
+                return false;
+            }
+        }
+        std::vector<float> gr, gl;
+        if (!cuda_ok(cudaStreamSynchronize(st), "ring sync") || !sum_ring.get(gr, sum_ring.n, st) ||
+            !sum_lin.get(gl, sum_lin.n, st)) {
+            return false;
+        }
+        const size_t diff = count_diff(gr, gl);
+        ck.expect(diff == 0, "KVM1 16-cell ring wrap-around matches linear summary_update bitwise");
+        printf("  KVM1 16-cell ring wrap (32 cells / 8 blocks): diff %zu floats\n", diff);
+    }
+    // 2) Tile-interleaved FP16 summaries across stride S=8, ordinals 0 and 6 (like Card 0's 6 target + 1 draft)
+    for (const int32_t depth : {2051, 8192, 65536}) {
+        const int32_t B = 3;
+        const case_data cd = make_synthetic(depth, B);
+        const int32_t n_kv = depth + B, nb = n_kv / R;
+        const int32_t stride = 8;
+        const size_t tile_bytes_layer = size_t(q::tile_blocks) * HD * 2; // 8,192 B
+        const size_t n_tiles = size_t(nb + q::tile_blocks - 1) / q::tile_blocks;
+        const size_t pool_bytes = n_tiles * stride * tile_bytes_layer;
+        dev_buf<uint16_t> keys(cd.keys.size());
+        dev_buf<uint8_t> sum_pool(pool_bytes);
+        dev_buf<float> qv(cd.qv.size()), kn(HD), qn(HD);
+        dev_buf<uint8_t> ws_mem(q::workspace_bytes());
+        dev_buf<uint32_t> body(size_t(q::body_words(depth, B)));
+        dev_buf<int32_t> offsets(size_t(B) + 1), d_depth(1);
+        if (!keys.p || !sum_pool.p || !qv.p || !kn.p || !qn.p || !ws_mem.p || !body.p || !offsets.p || !d_depth.p ||
+            !keys.put(cd.keys, st) || !qv.put(cd.qv, st) || !kn.put(cd.k_norm, st) || !qn.put(cd.q_norm, st) ||
+            !d_depth.put(std::vector<int32_t>{depth}, st) ||
+            !cuda_ok(cudaMemsetAsync(sum_pool.p, 0xaa, pool_bytes, st), "sum_pool") ||
+            !cuda_ok(cudaMemsetAsync(ws_mem.p, 0, q::workspace_bytes(), st), "ws")) {
+            return false;
+        }
+        // CPU reference: F32 pooled keys + F16-rounded scores
+        std::vector<float> pooled(static_cast<size_t>(nb) * HD);
+        std::vector<int32_t> bpos(static_cast<size_t>(nb));
+        for (int32_t b = 0; b < nb; ++b) {
+            bpos[size_t(b)] = b * R;
+            for (int e = 0; e < HD; ++e) {
+                float x = 0.0f;
+                for (int r = 0; r < R; ++r) {
+                    const float v = from_bf16(cd.keys[(size_t(b) * R + r) * HD + e]);
+                    x = r == 0 ? v : fadd(x, v);
+                }
+                pooled[size_t(b) * HD + e] = ffma(x, 1.0f / float(R), 0.0f);
+            }
+        }
+        std::vector<float> qref = cd.qv;
+        std::vector<int32_t> qpos(static_cast<size_t>(B) * NH);
+        for (int32_t i = 0; i < B * NH; ++i) {
+            qpos[size_t(i)] = depth + i / NH;
+        }
+        if (!norm_rope_ref(pooled, bpos, cd.k_norm, rp, orc) || !norm_rope_ref(qref, qpos, cd.q_norm, rp, orc)) {
+            return false;
+        }
+        std::vector<float> sc_f32(size_t(B) * nb), sc_f16(size_t(B) * nb);
+        for (int32_t t = 0; t < B; ++t) {
+            for (int32_t b = 0; b < nb; ++b) {
+                sc_f32[size_t(t) * nb + b] = score_ref(&pooled[size_t(b) * HD], qref, t, nullptr);
+                sc_f16[size_t(t) * nb + b] = score_ref(&pooled[size_t(b) * HD], qref, t, f16_round);
+            }
+        }
+        std::vector<uint32_t> ref_f32, ref_f16;
+        std::vector<int32_t> off_f32, off_f16;
+        for (int32_t t = 0; t < B; ++t) {
+            off_f32.push_back(int32_t(ref_f32.size() * 4));
+            off_f16.push_back(int32_t(ref_f16.size() * 4));
+            select_ref_row(&sc_f32[size_t(t) * nb], depth + t, ref_f32);
+            select_ref_row(&sc_f16[size_t(t) * nb], depth + t, ref_f16);
+        }
+        off_f32.push_back(int32_t(ref_f32.size() * 4));
+        off_f16.push_back(int32_t(ref_f16.size() * 4));
+        const q::workspace ws = q::carve(ws_mem.p);
+        for (const int32_t ord : {0, 6}) {
+            float * layer_base = reinterpret_cast<float *>(sum_pool.p + size_t(ord) * tile_bytes_layer);
+            q::update_args u = {keys.p, kn.p, layer_base, 0, nb, rp, 0};
+            u.f16 = true;
+            u.f16_stride = stride;
+            q::select_args sa = {layer_base, qv.p, qn.p, d_depth.p, q::max_cells, rp, ws, body.p, offsets.p};
+            sa.f16 = true;
+            sa.f16_stride = stride;
+            std::vector<uint32_t> got_body;
+            std::vector<int32_t> got_off;
+            if (!q::summary_update(u, st) || !q::select(B, sa, st) ||
+                !cuda_ok(cudaStreamSynchronize(st), "f16 select") || !body.get(got_body, body.n, st) ||
+                !offsets.get(got_off, offsets.n, st)) {
+                return false;
+            }
+            const size_t diff_body = count_diff(got_body, ref_f16);
+            ck.expect(diff_body == 0 && got_off == off_f16,
+                      "KVM1 f16 summary (d=" + std::to_string(depth) + ", ord=" + std::to_string(ord) +
+                          ") matches FP16 CPU ref bitwise");
+            if (ord == 6) {
+                int min_ov = q::top_blocks;
+                for (int32_t t = 0; t < B; ++t) {
+                    const std::set<int32_t> s32 = blocks_of(ref_f32, off_f32[size_t(t)]);
+                    const std::set<int32_t> s16 = blocks_of(got_body, got_off[size_t(t)]);
+                    int ov = 0;
+                    for (int32_t b : s32) {
+                        ov += s16.count(b) != 0;
+                    }
+                    min_ov = std::min(min_ov, ov);
+                }
+                printf("  KVM1 f16 tile-interleaved (S=%d, d=%d): bitwise vs F16 ref diff=%zu; QI-11 overlap vs F32 "
+                       "min %d/512\n",
+                       stride, depth, diff_body, min_ov);
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int fnfl_qsa_test(int device, const std::vector<int32_t> & depths_in, const std::vector<int32_t> & rows_in,
@@ -1008,6 +1154,8 @@ int fnfl_qsa_test(int device, const std::vector<int32_t> & depths_in, const std:
             ok = ok && run_case(cd, st, orc, ck);
             ++n_cases;
         }
+        ok = ok && test_kvm1_ring_and_f16(st, orc, ck);
+        ++n_cases;
     }
     if (!fixture.empty()) {
         // the capture's depth, then qa-bench's clustered point (196,608 cells, B = 3)

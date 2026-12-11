@@ -78,6 +78,8 @@ struct fnfl_target_args {
     // KV8 (--kv-format q8, global; the switch ends at KV8's disposition): the target KV in the 8-bit format
     // (state_params::kv_q8); pool_cells: a multi-slot load's KV pool cells (0: a slot's)
     bool kv_q8 = false;
+    bool draft_kv_q8 = false; // KVM1 Stage 2A (--draft-kv-format auto|f16|q8)
+    bool idx_f16 = false;     // KVM1 Stage 2B (--index-format f32|f16)
     int32_t pool_cells = 0;
     // KV8 (model-test full with kv_q8: KV8's load 4): spec's C4a..C4f checks on this prompt after the q8 passes, on the
     // same loaded model (--spec-ids IDS, with --draft-attention and --decode-s); empty: none

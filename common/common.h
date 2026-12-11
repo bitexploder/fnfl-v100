@@ -223,11 +223,11 @@ struct common_params_sampling {
     int32_t min_keep           = 0;      // 0 = disabled, otherwise samplers should return at least min_keep tokens
     int32_t top_k              = 20;     // <= 0 to use vocab size
     float   top_p              = 0.95f;  // 1.0 = disabled
-    float   min_p              = 0.05f;  // 0.0 = disabled
+    float   min_p              = 0.0f;   // 0.0 = disabled (KVM1 K6: Thinking Mode default)
     float   xtc_probability    = 0.00f;  // 0.0 = disabled
     float   xtc_threshold      = 0.10f;  // > 0.5 disables XTC
     float   typ_p              = 1.00f;  // typical_p, 1.0 = disabled
-    float   temp               = 0.80f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities
+    float   temp               = 1.0f;   // <= 0.0 to sample greedily (KVM1 K6: Thinking Mode default)
     float   dynatemp_range     = 0.00f;  // 0.0 = disabled
     float   dynatemp_exponent  = 1.00f;  // controls how entropy maps to temperature in dynamic temperature sampler
     int32_t penalty_last_n     = 64;     // last n tokens to penalize (0 = disable penalty)
@@ -280,7 +280,7 @@ struct common_params_sampling {
 
     // reasoning budget sampler parameters
     // these are populated by the server/CLI based on chat template params
-    int32_t                   reasoning_budget_tokens   = -1;  // -1 = disabled, >= 0 = token budget
+    int32_t                   reasoning_budget_tokens   = 32768; // KVM1 K6: default 32768 (-1 = unlimited, >= 0 = budget)
     std::vector<llama_token>  reasoning_budget_start;          // start tag token sequence
     std::vector<llama_tokens> reasoning_budget_end;            // end tag token sequences; the first tag is used as the forcing sequence
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
@@ -448,6 +448,18 @@ struct common_params_fnfl {
     std::string          ple_table;              // lazy or full; empty: the engine's default (lazy)
     bool                 ple_warm = true;        // STALL: --fnfl-ple-warm on|off
     int32_t              spec_d         = 2;     // SP2: the drafts a speculative step proposes, 1..4
+    int32_t              cascade_ngram  = 4;     // F16P4 (s6/s8): gated n-gram draft chain order (0 off; default 4): --fnfl-draft-chain-ngram
+    int32_t              cascade_cap    = 150000; // J10-T5b: cascade table entries a order: --fnfl-draft-chain-cap
+    int32_t              cascade_mode   = 3;     // F16P4 (s6/s8): 0 off, 1 append, 2 substitute, 3 chain (default): --fnfl-draft-chain-mode
+    int32_t              cascade_chain  = 3;     // J14: chain mode only, max links a chain step proposes, 1..4: --fnfl-draft-chain-depth
+    int32_t              cascade_chain_min_gen = 0; // J17: chain mode only, band gate: chain drafts only after >= N generated tokens (0 open): --fnfl-draft-chain-min-gen
+    int32_t              cascade_lead   = 2;     // J10-C: substitute/chain gate, the key's argmax lead: --fnfl-draft-chain-lead
+    int32_t              cascade_min_order = 2;  // J10-C: substitute/chain gate, the shortest key: --fnfl-draft-chain-min-order
+    bool                 adaptive_d        = false; // J12: adaptive spec_d (0|1): --fnfl-adaptive-d (0 = baseline exactly)
+    int32_t              adaptive_window   = 64;    // J12: the accept-rate EMA's time constant, spec steps: --fnfl-adaptive-window
+    int32_t              adaptive_cooldown = 64;    // J12: spec steps between policy changes: --fnfl-adaptive-cooldown
+    int32_t              adaptive_margin   = 50;   // J12: the EV hysteresis band, per-mille: --fnfl-adaptive-margin
+    bool                 cascade_adaptive  = false; // J12: substitution gate coupling (0|1): --fnfl-cascade-adaptive
     int32_t              small_read_rows = 512;   // MUP1: beside writers a read of at most N rows runs in one step
     // APF1 (--fnfl-writer-pause-ms P, 10 .. 1,000; live through POST /props tu.writer_pause_ms): beside writers each
     // box runs read units only before the latest start that keeps every writer group's next step within P ms
@@ -461,6 +473,14 @@ struct common_params_fnfl {
     int32_t              expert_cpu      = -1;   // ME1: the CPU expert workers (-1: physical cores less one)
     bool                 cached_tp       = false; // ME1: the two cards with the routed experts from the cache
     bool                 kv_host         = false; // ME1: the host-backed KV tier (with single_card)
+    // VIS1B (Route B, --fnfl-mmproj-host / --fnfl-mmproj-host-chunk N): the vision projector host-resident,
+    // its device arena and scratch borrowed per image run; N: the borrowed scratch's encoder chunk (0: 1024).
+    // --fnfl-mmproj-host-stream: the borrowed weight arena is one encoder stage at a time (block-group H2D)
+    bool                 mmproj_host      = false;
+    int32_t              mmproj_host_chunk = 0;
+    bool                 mmproj_host_stream = false;
+    // F16P3 (s1, --fnfl-state-cache; default off): the RAM state cache, capped by --cache-ram (cache_ram_mib)
+    bool                 state_cache        = false;
     int32_t              device_cap_mib  = -1;    // ME1: a ceiling on the device's whole use (-1: none)
     std::string          expert_profile;          // ME2: the expert cache's boot ranking (a STRP file)
     std::string          expert_profile_save;     // ME2: where the cache saves its learned ranking
@@ -470,6 +490,8 @@ struct common_params_fnfl {
     std::vector<std::pair<std::string, std::string>> settings;
     int32_t              expert_reserve_mib = 768;
     std::string          kv_format;                // KV8: bf16 or q8; empty: the engine's default (bf16)
+    std::string          draft_kv_format;          // KVM1 Stage 2A: auto, f16, or q8 (empty: auto)
+    std::string          index_format;             // KVM1 Stage 2B: f32 or f16 (empty: f32)
     // TTTS1: the split across two boxes at layer K (0: one box), its follower's address and port, X-HELLO's commit
     // and device-code digest
     int32_t                                          split_layer = 0;
